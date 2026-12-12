@@ -12,8 +12,10 @@ manifest.json의 "pg" 구역
 import importlib.util
 import json
 import os
+import pwd
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -317,6 +319,108 @@ def plan_line(row):
                       "true" if row["consent"] else "false", "true" if row["notation"] else "false"])
 
 
+# D-14 파일 권한 계획 -------------------------------------------------------------
+
+FILE_MASK = 0o640
+HISTORY_MASK = 0o600
+DATA_DIR_MASK = 0o700
+PATHS_SQL = """
+SELECT json_build_object(
+    'config', current_setting('config_file'),
+    'hba', current_setting('hba_file'),
+    'ident', current_setting('ident_file'),
+    'included', coalesce((SELECT json_agg(DISTINCT sourcefile)
+                          FROM pg_file_settings WHERE sourcefile IS NOT NULL), '[]'),
+    'config_error', EXISTS (SELECT 1 FROM pg_file_settings WHERE error IS NOT NULL),
+    'data', current_setting('data_directory'),
+    'log_dir', current_setting('log_directory'),
+    'collector', current_setting('logging_collector'))::text
+"""
+
+
+def _inside(path, root):
+    real, base = os.path.realpath(str(path)), os.path.realpath(str(root))
+    return real == base or real.startswith(base.rstrip("/") + "/")
+
+
+def file_row(path, kind, mask, owners, data_dir=None):
+    """경로 하나의 처리 방식. status: change | ok | manual | missing. 권한 비트만 줄이고 소유자는 바꾸지 않는다."""
+    row = {"path": str(path), "kind": kind, "uid": None, "mode": None, "new_mode": None,
+           "status": "manual", "reason": None}
+    if any(ord(char) < 32 for char in str(path)):
+        row["reason"] = "경로에 제어 문자가 있습니다"
+        return row
+    if not path.is_absolute():
+        row["reason"] = "절대 경로가 아닙니다"
+        return row
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        row.update(status="missing", reason="파일이 없습니다")
+        return row
+    row.update(uid=info.st_uid, mode=stat.S_IMODE(info.st_mode))
+    if stat.S_ISLNK(info.st_mode):
+        row["reason"] = "심볼릭 링크라 건드리지 않습니다"
+    elif kind == "dir" and not stat.S_ISDIR(info.st_mode):
+        row["reason"] = "디렉터리가 아닙니다"
+    elif kind == "file" and not stat.S_ISREG(info.st_mode):
+        row["reason"] = "일반 파일이 아닙니다"
+    elif kind == "file" and info.st_nlink != 1:
+        row["reason"] = "하드링크가 {}개라 건드리지 않습니다".format(info.st_nlink)
+    elif path.parent.resolve() != path.parent:
+        row["reason"] = "상위 경로에 심볼릭 링크가 있습니다"
+    elif data_dir is not None and not _inside(path, data_dir):
+        row["reason"] = "data_directory 밖의 경로라 건드리지 않습니다"
+    elif info.st_uid not in owners:
+        row["reason"] = "소유자 UID {}가 root·postgres가 아니라 바꾸지 않습니다".format(info.st_uid)
+    else:
+        row["new_mode"] = row["mode"] & mask
+        row["status"] = "change" if row["new_mode"] != row["mode"] else "ok"
+    return row
+
+
+def plan_files(info, postgres_uid, postgres_home):
+    """check/D-14.sh와 같은 경로를 대상으로 한다. 설정·로그 파일은 data_directory 안에 있어야 한다.
+
+    .psql_history는 postgres 홈 디렉터리의 파일이라 data_directory 조건을 적용하지 않는다.
+    """
+    owners = {0, postgres_uid}
+    data_dir = Path(info["data"])
+    rows, seen = [], set()
+
+    def add(path, kind, mask, inside):
+        if str(path) in seen:
+            return
+        seen.add(str(path))
+        rows.append(file_row(path, kind, mask, owners, data_dir if inside else None))
+
+    add(data_dir, "dir", DATA_DIR_MASK, False)
+    for name in [info["config"], info["hba"], info["ident"]] + sorted(info["included"]):
+        add(Path(name), "file", FILE_MASK, True)
+    if info["collector"] == "on":
+        log_dir = data_dir / info["log_dir"]
+        if log_dir.is_symlink() or not log_dir.is_dir() or not _inside(log_dir, data_dir):
+            rows.append({"path": str(log_dir), "kind": "dir", "uid": None, "mode": None, "new_mode": None,
+                         "status": "manual",
+                         "reason": "로그 디렉터리가 data_directory 안의 일반 디렉터리가 아니라 로그 파일을 건드리지 않습니다"})
+        else:
+            for entry in sorted(log_dir.iterdir()):
+                if entry.is_symlink() or entry.is_file():
+                    add(entry, "file", FILE_MASK, True)
+    history = Path(postgres_home, ".psql_history")
+    if os.path.lexists(str(history)):
+        add(history, "file", HISTORY_MASK, False)
+    return rows
+
+
+def file_line(row):
+    def octal(value):
+        return "-" if value is None else "{:04o}".format(value)
+    path = "".join(" " if ord(char) < 32 else char for char in row["path"])
+    return "\t".join([row["status"], row["kind"], path, "-" if row["uid"] is None else str(row["uid"]),
+                      octal(row["mode"]), octal(row["new_mode"]), row["reason"] or "-"])
+
+
 # manifest 조작 ------------------------------------------------------------------
 
 def pg_section(data):
@@ -387,12 +491,13 @@ def validate(root, code, db, identity):
     current.update(db.node())
     if current["system_identifier"] != recorded["system_identifier"]:
         raise FixError("백업한 클러스터와 다른 PostgreSQL 클러스터입니다.")
-    if section["settings"]:
+    # ALTER SYSTEM 설정과 파일 권한은 노드마다 다르므로 백업한 노드에서만 롤백한다.
+    if section["settings"] or data.get("files"):
         same_host = current["hostname"] == recorded["hostname"]
         if recorded.get("machine_id") and current.get("machine_id"):
             same_host = same_host and current["machine_id"] == recorded["machine_id"]
         if not same_host:
-            raise FixError("ALTER SYSTEM 설정은 노드마다 저장되므로 백업한 노드({})에서만 롤백할 수 있습니다."
+            raise FixError("ALTER SYSTEM 설정과 파일 권한은 노드마다 다르므로 백업한 노드({})에서만 롤백할 수 있습니다."
                            .format(recorded["hostname"]))
     if section["roles"] and current["role"] != "primary":
         raise FixError("역할 변경은 현재 primary에서만 롤백할 수 있습니다.")
@@ -436,6 +541,18 @@ def main(argv):
     if action == "lines":
         for line in db.lines(args[0]):
             print(line)
+        return 0
+    if action == "plan-files":
+        info = db.run_json(PATHS_SQL)
+        try:
+            postgres = pwd.getpwnam("postgres")
+        except KeyError:
+            raise FixError("postgres 운영체제 계정을 확인하지 못했습니다.") from None
+        if info["config_error"]:
+            print("\t".join(["note", "-", "-", "-", "-", "-",
+                             "pg_file_settings에 오류가 있는 설정 파일이 있어 점검이 판정을 보류할 수 있습니다"]))
+        for row in plan_files(info, postgres.pw_uid, postgres.pw_dir):
+            print(file_line(row))
         return 0
     if action == "plan-settings":
         code, key = args

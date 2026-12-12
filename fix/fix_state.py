@@ -30,7 +30,11 @@ def load(root, code):
     return data
 
 
-def fingerprint(path, metadata_only=False):
+def fingerprint(path, metadata_only=False, ignore_content=False):
+    """[dev, ino, uid, gid, mode, 내용 해시, xattr]. ignore_content면 내용 해시 자리에 None을 둔다.
+
+    ignore_content는 권한만 바꾸는 mode 백업용이다. 계속 기록되는 로그 파일도 롤백할 수 있게 한다.
+    """
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -42,6 +46,9 @@ def fingerprint(path, metadata_only=False):
                 None, {key: os.getxattr(str(path), key).hex() for key in os.listxattr(str(path))}]
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("일반 단일 링크 파일이 필요합니다: {}".format(path))
+    if ignore_content:
+        return [info.st_dev, info.st_ino, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                None, {key: os.getxattr(str(path), key).hex() for key in os.listxattr(str(path))}]
     with path.open("rb") as stream:
         digest = hashlib.sha256()
         for block in iter(lambda: stream.read(65536), b""):
@@ -51,7 +58,7 @@ def fingerprint(path, metadata_only=False):
 
 
 def entry_fingerprint(path, entry):
-    return fingerprint(path, entry["metadata_only"])
+    return fingerprint(path, entry["metadata_only"], entry.get("ignore_content", False))
 
 
 def private(path):
@@ -182,7 +189,11 @@ def main():
             raise ValueError("검증할 수 없는 백업 경로: {}".format(path))
         if any(entry["path"] == filename for entry in records):
             raise ValueError("중복 백업 경로: {}".format(path))
-        entry = {"path": filename, "payload": payload, "metadata_only": kind == "metadata"}
+        if kind not in {"file", "metadata", "mode"}:
+            raise ValueError("지원하지 않는 백업 종류입니다: {}".format(kind))
+        # mode: 소유자·권한·xattr만 기록하고 내용은 비교하지 않는다(D-14 권한 축소).
+        entry = {"path": filename, "payload": payload, "metadata_only": kind in {"metadata", "mode"},
+                 "ignore_content": kind == "mode"}
         before = entry_fingerprint(path, entry)
         entry["before"] = before
         if before is not None and kind == "file":

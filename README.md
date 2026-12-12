@@ -54,7 +54,7 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 | D-08 | 자동: `password_encryption=scram-sha-256` | 없음 | 노드마다 | **구현** |
 | D-10 | 수동 안내(guide_only) | - | - | 예정 |
 | D-11 | 수동 안내(manual_only) | - | - | 예정 |
-| D-14 | 자동: 주요 파일 권한 비트 축소 | 없음 | 노드마다 | 예정 |
+| D-14 | 자동: 주요 파일 권한 비트 축소 | 없음 | 노드마다 | **구현** |
 | D-20 | 수동 안내(manual_only) | - | - | 예정 |
 | D-25 | 수동 안내(manual_only) | - | - | 예정 |
 | D-26 | 자동: 기준값 `required_settings` 중 reload 가능한 설정 | 조건부: `log_statement`를 `ddl`·`mod`·`all`로, `log_min_duration_statement`를 `-1`이 아닌 값으로 바꿀 때만 | 노드마다 | **구현** |
@@ -94,6 +94,23 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 
 - 실행 중인 노드의 `password_encryption`을 `scram-sha-256`으로 바꿉니다. primary와 standby 모두에서 실행합니다.
 - SCRAM이 아닌 저장 비밀번호는 바꾸지 않습니다. 해당 역할 이름과 재설정 방법만 안내합니다. 비밀번호는 primary에서 psql의 `\password <역할>`로 재설정합니다. `ALTER ROLE ... PASSWORD '평문'`은 로그에 남을 수 있습니다.
+
+### D-14
+
+- 경로는 check와 같은 쿼리로 조회합니다(`config_file`, `hba_file`, `ident_file`, `pg_file_settings`의 포함 파일, `data_directory`, `log_directory`, `logging_collector`). 경로는 하드코딩하지 않습니다. `.psql_history`는 postgres 운영체제 계정의 홈 디렉터리에서 찾습니다.
+- 권한 비트만 줄이고(`chmod`, 현재 권한 AND 기준) 소유자는 바꾸지 않습니다.
+  - 설정 파일과 로그 파일: `0640`
+  - `.psql_history`: `0600`
+  - `data_directory`: `0700`
+- 다음은 건드리지 않고 수동 조치로 남깁니다. 이때 결과는 `outcome: incomplete`, `reason_code: manual_action_required`, 종료 코드 1입니다.
+  - 소유자가 root나 postgres가 아닌 파일
+  - 심볼릭 링크, 상위 경로에 링크가 있는 경로
+  - 하드링크가 여러 개인 파일
+  - data_directory 밖으로 나가는 설정·로그 경로(`..`나 링크로 나가는 경우 포함)
+- `.psql_history`는 홈 디렉터리에 있는 파일이라 data_directory 조건을 적용하지 않습니다. 다만 링크와 하드링크, 소유자 조건은 똑같이 적용합니다. Patroni 환경에서는 설정 파일이 모두 data_directory 안에 있습니다. Ubuntu 기본 패키지처럼 설정 파일이 `/etc/postgresql/...`에 있는 서버에서는 그 파일들이 수동 조치 대상이 됩니다.
+- 파일 권한은 노드마다 다르므로 primary와 standby 모두에서 동의 없이 실행합니다. `patroni.yml`은 대상이 아닙니다.
+- **Patroni 주의:** Patroni는 재시작할 때 `postgresql.conf`와 `pg_hba.conf`를 다시 만들어 권한이 바뀔 수 있습니다. 재시작 뒤에 다시 점검합니다. 파일이 새로 만들어지면 inode가 달라져 이전 백업으로는 롤백할 수 없습니다.
+- 백업은 `fix_state.py`의 metadata 백업에 `mode` 종류를 더해 씁니다. `mode`는 장치, inode, 소유자, 권한, xattr만 기록하고 파일 내용은 비교하지 않습니다. 기존 `metadata`는 일반 파일의 내용 해시도 비교하기 때문에, 계속 기록되는 로그 파일은 적용과 롤백이 항상 거부됩니다. 롤백은 백업한 노드(hostname, machine-id)에서만 할 수 있습니다.
 
 ### D-26
 
@@ -139,6 +156,7 @@ sudo bash fix/D-08-fix.sh --rollback --backup-id <백업-ID>
 python3 -m unittest discover -s tests -v        # DB 접속 없음. Python 3.6, 3.9, 3.12
 bash tests/integration/run_d08_integration.sh   # docker, postgres:16 이미지 필요
 bash tests/integration/run_d26_integration.sh
+bash tests/integration/run_d14_integration.sh
 ```
 
 이 관리 VM은 docker가 `/usr/local/bin`에 있습니다. `sudo`로 실행하면 `secure_path`에 이 경로가 없어 docker를 찾지 못합니다. 통합 테스트를 `sudo`로 실행할 때는 현재 PATH를 넘깁니다.
@@ -146,14 +164,18 @@ bash tests/integration/run_d26_integration.sh
 ```bash
 sudo env "PATH=$PATH" bash tests/integration/run_d08_integration.sh
 sudo env "PATH=$PATH" bash tests/integration/run_d26_integration.sh
+sudo env "PATH=$PATH" bash tests/integration/run_d14_integration.sh
 ```
 
 - `tests/test_fix_describe.py`: `--describe` 계약, 권한 없는 실행 거부, 스크립트 구문, `require_consent()`의 결과 필드(`consent_required`, `consent_flag`)를 확인합니다.
 - `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다. D-26의 설정 계획(기준값, context 분류, 값 정규화, 동의 판단)도 확인합니다.
+- `tests/test_fix_files.py`: 임시 디렉터리의 실제 파일로 D-14 계획(권한 마스크, 소유자, 링크, 하드링크, data_directory 밖 경로, 로그 디렉터리)과 `mode` 백업·복구를 확인합니다.
+- `tests/test_fix_describe.py`의 `D14PlanTest`: 가짜 `pgstate`로 D-14 `fix_plan`의 bash 처리를 확인합니다.
 - `tests/test_fix_describe.py`의 `D26PlanTest`: 가짜 `pgstate`로 D-26 `fix_plan`의 bash 처리를 확인합니다. 계획 줄 해석, 조건부 동의, 재시작 안내, 기준값 없음 처리가 대상입니다.
 - `tests/integration/`: primary와 streaming standby 컨테이너(Patroni 없음)에서 실제 fix와 check를 실행합니다.
   - `run_d08_integration.sh`: 미리보기, 노드별 적용, 다른 노드 롤백 거부, 롤백을 확인합니다.
   - `run_d26_integration.sh`: 기준값 없음 거부, `log_statement` 동의 거부와 허용, 재시작이 필요한 설정 처리, 노드별 적용, 롤백을 확인합니다.
+  - `run_d14_integration.sh`: 미리보기 무변경, 권한 축소, 소유자가 다른 파일·심볼릭 링크·하드링크 건너뛰기, 로그가 더 기록된 뒤의 롤백, 정리 후 양호 판정을 확인합니다.
 
 ### 후속 작업
 

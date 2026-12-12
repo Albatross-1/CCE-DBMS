@@ -290,5 +290,62 @@ declare -p SET_VALUES >&2
         self.assertIn("기준값 D-26.required_settings", report["message"])
 
 
+class D14PlanTest(unittest.TestCase):
+    """D-14 fix_plan의 bash 처리(계획 줄 해석, 수동 조치, Patroni 주의)를 가짜 pgstate로 확인한다."""
+
+    SCRIPT = r"""
+source "$1/fix/D-14-fix.sh"
+pgstate() {
+    case $1 in
+        node) printf 'standby\t7000\tdb-a\n' ;;
+        plan-files) printf '%b' "$PLAN" ;;
+        *) return 3 ;;
+    esac
+}
+exec {REPORT_FD}>&1
+trap report EXIT
+OPERATION=dry-run
+fix_plan
+OUTCOME=planned REASON=dry_run
+declare -p FILES MODES OWNERS >&2
+"""
+
+    def run_plan(self, plan):
+        with tempfile.TemporaryDirectory() as directory:
+            fix = Path(directory) / "fix"
+            fix.mkdir()
+            for path in (ROOT / "fix").iterdir():
+                if path.suffix in {".sh", ".py"}:
+                    text = path.read_text()
+                    if path.name == "D-14-fix.sh":
+                        text = text.rstrip()[:-len('fix_main "$@"')]
+                    (fix / path.name).write_text(text)
+            result = subprocess.run(["bash", "-c", self.SCRIPT, "test", directory], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, universal_newlines=True, env=dict(os.environ, PLAN=plan))
+        return result.returncode, json.loads(result.stdout), result.stderr
+
+    def test_changes_manual_rows_and_standby_are_handled(self):
+        plan = (r"change\tdir\t/srv/pg data\t26\t0750\t0700\t-\n"
+                r"change\tfile\t/srv/pg data/pg_hba.conf\t26\t0644\t0640\t-\n"
+                r"ok\tfile\t/srv/pg data/postgresql.conf\t26\t0600\t0600\t-\n"
+                r"manual\tfile\t/srv/pg data/pg_ident.conf\t1001\t0644\t-\t소유자 UID 1001가 root·postgres가 아니라 바꾸지 않습니다\n"
+                r"note\t-\t-\t-\t-\t-\tpg_file_settings에 오류\n")
+        rc, report, stderr = self.run_plan(plan)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["plan"], ["/srv/pg data: 권한 0750 -> 0700 (UID 26 유지)",
+                                          "/srv/pg data/pg_hba.conf: 권한 0644 -> 0640 (UID 26 유지)"])
+        self.assertIn('declare -a FILES=([0]="/srv/pg data" [1]="/srv/pg data/pg_hba.conf")', stderr)
+        self.assertIn('declare -a MODES=([0]="0700" [1]="0640")', stderr)
+        self.assertIn("[수동] /srv/pg data/pg_ident.conf: 소유자 UID 1001", report["message"])
+        self.assertIn("[주의] pg_file_settings에 오류", report["message"])
+        self.assertIn("Patroni는 재시작할 때 postgresql.conf와 pg_hba.conf를 다시 만들어", report["message"])
+        self.assertIn("노드: db-a (standby)", report["message"])
+        self.assertEqual((report["consent_required"], report["consent_flag"]), (False, None))
+
+    def test_unknown_status_is_rejected(self):
+        rc, report, _ = self.run_plan(r"weird\tfile\t/x\t0\t0644\t0640\t-\n")
+        self.assertEqual((rc, report["outcome"]), (2, "rejected"))
+
+
 if __name__ == "__main__":
     unittest.main()
