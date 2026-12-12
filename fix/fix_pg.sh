@@ -64,6 +64,20 @@ pg_dcs_hint() {
     log "  (postgresql.auto.conf 값이 DCS 값보다 우선합니다. DCS 반영 뒤 auto.conf 값은 그대로 두거나 롤백으로 지웁니다.)"
 }
 
+# D-02·D-03 역할 계획을 PG_PLAN에 읽는다. 기준값 없음(2)·잘못된 --role(4)은 변경 없이 종료 코드 2.
+PG_PLAN=
+pg_role_plan() {
+    local action=$1 rc=0
+    shift
+    PG_PLAN=$(pgstate "$action" -- "$@" 2>&1) || rc=$?
+    case $rc in
+        0) ;;
+        2) REASON=baseline_missing; die "$PG_PLAN" ;;
+        4) REASON=invalid_request; die "$PG_PLAN" ;;
+        *) die "역할 계획을 만들지 못했습니다: $PG_PLAN" ;;
+    esac
+}
+
 # 실패 사유를 결과 JSON의 message에도 남긴다.
 pg_logged() {
     local output

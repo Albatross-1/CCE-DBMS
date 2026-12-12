@@ -101,6 +101,35 @@ class FakePostgreSQL:
     def reload(self):
         self.loaded = {name: self.effective(name) for name in self.SPEC}
 
+    # 역할 -----------------------------------------------------------------
+    next_oid = 16384
+
+    def add_role(self, name, login=True, superuser=False, replication=False, password=True,
+                 valid_until=None, days=None, sessions=0):
+        if not hasattr(self, "role_table"):
+            self.role_table = {}
+        FakePostgreSQL.next_oid += 1
+        self.role_table[name] = {"name": name, "oid": str(FakePostgreSQL.next_oid), "login": login,
+                                 "superuser": superuser, "replication": replication, "password": password,
+                                 "valid_until": valid_until, "days": days, "sessions": sessions}
+        return self.role_table[name]
+
+    def roles(self):
+        return [dict(role) for _, role in sorted(getattr(self, "role_table", {}).items())]
+
+    def alter_role(self, name, attribute, value):
+        fix_pg.sql_identifier(name)
+        self.statements.append(("ALTER ROLE", name, attribute, value))
+        role = self.role_table[name]
+        if attribute == "rolcanlogin":
+            role["login"] = value
+        else:
+            role["valid_until"] = value or "infinity"
+            role["days"] = int(value.split("+", 1)[1]) if value and value.startswith("NOW+") else None
+
+    def expiry_after(self, days):
+        return "NOW+{}".format(days)
+
 
 class ManifestCase(unittest.TestCase):
     def setUp(self):
@@ -235,9 +264,11 @@ class ValidateTest(ManifestCase):
             fix_pg.validate(self.root, CODE, db, HOST)
 
     def role_backup(self, db):
+        role = db.add_role("app_old", login=False)
         fix_pg.begin(self.root, CODE, db, HOST)
         data = self.manifest()
-        data["pg"]["roles"].append({"name": "app_old", "attribute": "rolcanlogin", "before": True, "after": False})
+        data["pg"]["roles"].append({"name": "app_old", "oid": role["oid"], "attribute": "rolcanlogin",
+                                    "before": True, "after": False})
         data["state"] = "applied"
         fix_state.save(self.root, data)
 
@@ -400,7 +431,243 @@ class MultiSettingTest(ManifestCase):
         fix_pg.verify(self.root, "D-08", db)
 
 
+def standard_roles(db):
+    db.add_role("postgres", superuser=True, replication=True)
+    db.add_role("replicator", replication=True)
+    db.add_role("admin2", superuser=True)
+    db.add_role("app", sessions=3)
+    db.add_role("stale1", sessions=2)
+    db.add_role("stale2")
+    db.add_role("locked", login=False)
+    return db
+
+
+class PlanLockTest(unittest.TestCase):
+    """D-02: 허용 목록 밖 로그인 역할을 잠그되 보호 역할은 항상 제외한다."""
+
+    def setUp(self):
+        self.db = standard_roles(FakePostgreSQL())
+
+    def plan(self, allowed=("postgres", "app"), requested=()):
+        rows = fix_pg.plan_lock(self.db.roles(), None if allowed is None else list(allowed), set(requested))
+        return {row["role"]["name"]: row for row in rows}
+
+    def test_targets_and_protected_roles(self):
+        rows = self.plan()
+        kinds = {name: row["kind"] for name, row in rows.items()}
+        self.assertEqual(kinds, {"postgres": "protected", "replicator": "protected", "admin2": "protected",
+                                 "app": "allowed", "stale1": "in_use", "stale2": "target"})
+        self.assertIn("rolreplication", rows["replicator"]["reason"])
+        self.assertIn("rolsuper", rows["admin2"]["reason"])
+        self.assertEqual(rows["stale1"]["role"]["sessions"], 2)
+
+    def test_protected_roles_are_excluded_even_if_not_allowed(self):
+        rows = self.plan(allowed=[])
+        self.assertEqual(rows["postgres"]["kind"], "protected")
+        self.assertEqual(rows["stale2"]["kind"], "target")
+
+    def test_postgres_name_is_protected_without_attributes(self):
+        db = FakePostgreSQL()
+        db.add_role("postgres")
+        row = fix_pg.plan_lock(db.roles(), [], set())[0]
+        self.assertEqual((row["kind"], row["reason"]), ("protected", "기본 관리 역할 postgres"))
+
+    def test_role_option_narrows_targets(self):
+        rows = self.plan(requested=["stale2"])
+        self.assertEqual((rows["stale2"]["kind"], rows["stale1"]["kind"]), ("target", "in_use"))
+        db = FakePostgreSQL()
+        db.add_role("idle1")
+        db.add_role("idle2")
+        rows = {row["role"]["name"]: row["kind"] for row in fix_pg.plan_lock(db.roles(), [], {"idle1"})}
+        self.assertEqual(rows, {"idle1": "target", "idle2": "skipped"})
+
+    def test_role_in_use_is_locked_only_when_named(self):
+        """기준값 예시 "app"을 그대로 쓰면 실제 앱 계정 albatross_app이 대상이 된다. 세션이 있으면 일괄 적용에서 뺀다."""
+        db = FakePostgreSQL()
+        db.add_role("postgres", superuser=True)
+        db.add_role("albatross_replicator", replication=True)
+        db.add_role("albatross_app", sessions=4)
+        db.add_role("old_batch")
+        rows = {row["role"]["name"]: row for row in fix_pg.plan_lock(db.roles(), ["postgres", "app"], set())}
+        self.assertEqual(rows["albatross_app"]["kind"], "in_use")
+        self.assertEqual(rows["albatross_app"]["reason"], "현재 접속 세션 4개")
+        self.assertEqual(rows["old_batch"]["kind"], "target")
+        rows = {row["role"]["name"]: row["kind"]
+                for row in fix_pg.plan_lock(db.roles(), ["postgres", "app"], {"albatross_app"})}
+        self.assertEqual((rows["albatross_app"], rows["old_batch"]), ("target", "skipped"))
+
+    def test_role_option_outside_targets_is_rejected(self):
+        for name in ("app", "admin2", "postgres", "locked", "nobody"):
+            with self.subTest(name=name), self.assertRaises(fix_pg.InvalidRequest):
+                self.plan(requested=["stale1", name])
+
+    def test_missing_or_invalid_baseline(self):
+        with self.assertRaises(fix_pg.BaselineMissing):
+            self.plan(allowed=None)
+        with self.assertRaises(fix_pg.FixError):
+            fix_pg.plan_lock(self.db.roles(), "app", set())
+
+    def test_role_line_columns(self):
+        line = fix_pg.role_line(self.plan()["stale1"])
+        self.assertEqual(line.split("\t"), ["in_use", "stale1", "2", "-", "-", "현재 접속 세션 2개"])
+        line = fix_pg.role_line(self.plan()["stale2"])
+        self.assertEqual(line.split("\t"), ["target", "stale2", "0", "-", "-", "허용 목록 밖"])
+
+
+class PlanExpiryTest(unittest.TestCase):
+    """D-03: 명시한 역할에만 만료일을 걸고, 이미 기간 안이거나 만료된 역할은 건드리지 않는다."""
+
+    def setUp(self):
+        self.db = standard_roles(FakePostgreSQL())
+        self.db.add_role("svc_ok", valid_until="2027-01-01 00:00:00.000000+00", days=20)
+        self.db.add_role("svc_long", valid_until="2030-01-01 00:00:00.000000+00", days=1000)
+        self.db.add_role("svc_expired", valid_until="2026-01-01 00:00:00.000000+00", days=-5)
+        self.db.add_role("svc_nopw", password=False)
+        self.db.add_role("svc_inf", valid_until="infinity")
+
+    def plan(self, section, requested=()):
+        rows = fix_pg.plan_expiry(self.db.roles(), section, set(requested))
+        return {row["role"]["name"]: row["kind"] for row in rows}
+
+    def test_only_listed_roles_are_considered(self):
+        section = {"max_password_days": 90, "expiry_roles": ["app", "svc_ok", "svc_long", "svc_expired",
+                                                             "svc_nopw", "svc_inf", "admin2", "locked", "gone"]}
+        self.assertEqual(self.plan(section), {
+            "app": "target", "svc_ok": "ok", "svc_long": "target", "svc_expired": "expired",
+            "svc_nopw": "no_password", "svc_inf": "target", "admin2": "protected", "locked": "nologin",
+            "gone": "missing"})
+
+    def test_role_option_adds_to_baseline(self):
+        self.assertEqual(self.plan({"max_password_days": 90}, ["stale1"]), {"stale1": "target"})
+        self.assertEqual(self.plan({"max_password_days": 90, "expiry_roles": ["app"]}, ["stale1"]),
+                         {"app": "target", "stale1": "target"})
+
+    def test_nothing_named_changes_nothing(self):
+        for section in ({"max_password_days": 90}, {"max_password_days": 90, "expiry_roles": []}):
+            with self.subTest(section=section), self.assertRaises(fix_pg.BaselineMissing):
+                self.plan(section)
+
+    def test_max_days_is_required_and_positive(self):
+        with self.assertRaises(fix_pg.BaselineMissing):
+            self.plan({"expiry_roles": ["app"]})
+        for days in (0, -1, "90", True, 1.5):
+            with self.subTest(days=days), self.assertRaises(fix_pg.FixError):
+                self.plan({"expiry_roles": ["app"], "max_password_days": days})
+
+    def test_unknown_role_option_is_rejected(self):
+        with self.assertRaises(fix_pg.InvalidRequest):
+            self.plan({"max_password_days": 90}, ["nobody"])
+
+    def test_protected_role_option_is_only_guided(self):
+        self.assertEqual(self.plan({"max_password_days": 90}, ["postgres"]), {"postgres": "protected"})
+
+
+class RoleRecordTest(ManifestCase):
+    def setUp(self):
+        super().setUp()
+        self.db = standard_roles(FakePostgreSQL())
+        fix_pg.begin(self.root, CODE, self.db, HOST)
+
+    def test_lock_records_name_oid_before_and_after(self):
+        item = fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        record = self.manifest()["pg"]["roles"][0]
+        self.assertEqual(record, item)
+        self.assertEqual((record["name"], record["oid"], record["attribute"], record["before"], record["after"]),
+                         ("stale1", self.db.role_table["stale1"]["oid"], "rolcanlogin", True, False))
+        self.assertFalse(self.db.role_table["stale1"]["login"])
+        fix_pg.verify(self.root, CODE, self.db)
+
+    def test_protected_role_cannot_be_changed(self):
+        for name in ("postgres", "replicator", "admin2"):
+            with self.subTest(name=name), self.assertRaises(fix_pg.FixError):
+                fix_pg.apply_role(self.root, CODE, self.db, name, "rolcanlogin", False)
+        self.assertEqual([s for s in self.db.statements if s[0] == "ALTER ROLE"], [])
+
+    def test_standby_backup_cannot_change_roles(self):
+        data = self.manifest()
+        data["pg"]["node"]["role"] = "standby"
+        fix_state.save(self.root, data)
+        with self.assertRaisesRegex(fix_pg.FixError, "primary"):
+            fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+
+    def seal(self):
+        data = self.manifest()
+        data["state"] = "applied"
+        fix_state.save(self.root, data)
+
+    def test_lock_rollback_restores_login(self):
+        fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        self.seal()
+        fix_pg.validate(self.root, CODE, self.db, {"hostname": "db-b", "machine_id": "m-b"})
+        fix_pg.restore(self.root, CODE, self.db, sleep=lambda _: None)
+        self.assertTrue(self.db.role_table["stale1"]["login"])
+
+    def test_recreated_role_with_new_oid_is_refused(self):
+        fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        self.seal()
+        self.db.add_role("stale1", login=False)
+        with self.assertRaisesRegex(fix_pg.FixError, "OID"):
+            fix_pg.validate(self.root, CODE, self.db, HOST)
+        with self.assertRaisesRegex(fix_pg.FixError, "OID"):
+            fix_pg.restore(self.root, CODE, self.db, sleep=lambda _: None)
+        self.assertFalse(self.db.role_table["stale1"]["login"])
+
+    def test_dropped_role_is_refused(self):
+        fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        self.seal()
+        del self.db.role_table["stale1"]
+        with self.assertRaisesRegex(fix_pg.FixError, "없어"):
+            fix_pg.validate(self.root, CODE, self.db, HOST)
+
+    def test_changed_after_apply_is_refused(self):
+        fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        self.seal()
+        self.db.role_table["stale1"]["login"] = True
+        with self.assertRaisesRegex(fix_pg.FixError, "바뀌어"):
+            fix_pg.validate(self.root, CODE, self.db, HOST)
+        with self.assertRaises(fix_pg.FixError):
+            fix_pg.verify(self.root, CODE, self.db)
+
+    def test_expiry_rollback_restores_previous_value(self):
+        self.db.role_table["stale2"]["valid_until"] = "2030-01-01 00:00:00.000000+00"
+        fix_pg.apply_role(self.root, CODE, self.db, "stale2", "rolvaliduntil", self.db.expiry_after(90))
+        fix_pg.apply_role(self.root, CODE, self.db, "app", "rolvaliduntil", self.db.expiry_after(90))
+        self.assertEqual(self.db.role_table["app"]["valid_until"], "NOW+90")
+        self.seal()
+        fix_pg.validate(self.root, CODE, self.db, HOST)
+        fix_pg.restore(self.root, CODE, self.db, sleep=lambda _: None)
+        self.assertEqual(self.db.role_table["stale2"]["valid_until"], "2030-01-01 00:00:00.000000+00")
+        # VALID UNTIL을 NULL로 되돌리는 구문이 없어 infinity로 복구한다.
+        self.assertEqual(self.db.role_table["app"]["valid_until"], "infinity")
+        self.assertEqual(self.db.statements[-1], ("ALTER ROLE", "stale2", "rolvaliduntil",
+                                                  "2030-01-01 00:00:00.000000+00"))
+
+    def test_value_not_taken_by_database_is_an_error(self):
+        original = self.db.alter_role
+
+        def ignore(name, attribute, value):
+            original(name, attribute, "2099-01-01 00:00:00.000000+00" if attribute == "rolvaliduntil" else value)
+        self.db.alter_role = ignore
+        with self.assertRaisesRegex(fix_pg.FixError, "계획한 값"):
+            fix_pg.apply_role(self.root, CODE, self.db, "app", "rolvaliduntil", self.db.expiry_after(90))
+        # 실행 전에 기록했으므로 자동 복구가 되돌릴 수 있다.
+        self.assertEqual(self.manifest()["pg"]["roles"][0]["before"], None)
+
+    def test_same_role_attribute_twice_is_refused(self):
+        fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+        with self.assertRaises(fix_pg.FixError):
+            fix_pg.apply_role(self.root, CODE, self.db, "stale1", "rolcanlogin", False)
+
+
 class SqlTest(unittest.TestCase):
+    def test_role_identifier_is_always_quoted(self):
+        self.assertEqual(fix_pg.sql_identifier("app"), '"app"')
+        self.assertEqual(fix_pg.sql_identifier('we"ird; DROP ROLE x'), '"we""ird; DROP ROLE x"')
+        self.assertEqual(fix_pg.sql_identifier("Mixed Case"), '"Mixed Case"')
+        for name in ("", "a\tb", "x" * 64, None):
+            with self.subTest(name=name), self.assertRaises(fix_pg.FixError):
+                fix_pg.sql_identifier(name)
+
     def test_setting_name_rejects_injection(self):
         for name in ("password_encryption; DROP ROLE x", "Password", "", "a b", "x" * 64, None):
             with self.subTest(name=name), self.assertRaises(fix_pg.FixError):

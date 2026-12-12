@@ -47,8 +47,8 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 | 항목 | 방식 | 동의 | 실행 노드 | 상태 |
 |---|---|---|---|---|
 | D-01 | 수동 안내(guide_only) | - | - | 예정 |
-| D-02 | 자동: 허용 목록 밖 로그인 역할을 NOLOGIN | `--accept-access-impact` | primary | 예정 |
-| D-03 | 자동: 명시한 역할에만 VALID UNTIL | `--accept-access-impact` | primary | 예정 |
+| D-02 | 자동: 허용 목록 밖 로그인 역할을 NOLOGIN | `--accept-access-impact` | primary | **구현** |
+| D-03 | 자동: 명시한 역할에만 VALID UNTIL | `--accept-access-impact` | primary | **구현** |
 | D-04 | 수동 안내(manual_only) | - | - | 예정 |
 | D-06 | 수동 안내(manual_only) | - | - | 예정 |
 | D-08 | 자동: `password_encryption=scram-sha-256` | 없음 | 노드마다 | **구현** |
@@ -89,6 +89,60 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
   3. 새 primary에서 `sudo bash fix/<항목>-fix.sh --rollback --backup-id <백업-ID>`를 실행합니다.
 
   설정 백업을 옮기면 hostname이 달라서 거부됩니다. 설정은 그 노드에만 있으므로 예전 노드에서 롤백합니다.
+
+### 실제 배포 계정
+
+albatross-mgmt가 배포하는 PostgreSQL 계정은 다음과 같습니다.
+
+| 계정 | 용도 | 근거(albatross-mgmt) |
+|---|---|---|
+| `postgres` | Patroni 슈퍼유저 | `ansible/deployment/templates/patroni-bootstrap.yml.j2`의 `authentication.superuser` |
+| `albatross_replicator` | 복제 | 같은 파일의 `authentication.replication` |
+| `albatross_app` | 앱 DB 계정 | `ansible/audit/files/postgres_recovery.py`가 `--role`로 만드는 앱 계정, `docs/operations/lifecycle.md` |
+
+check 예시 기준값은 앱 계정을 `app`으로 적고 있습니다. 이 값을 그대로 쓰면 `albatross_app`이 D-02 잠금 대상이 되고, 잠긴 뒤 앱이 다시 접속할 때 서비스가 멈춥니다. **D-02 기준값 `allowed_roles`에는 `albatross_app`을 반드시 넣어야 합니다.** `postgres`와 `albatross_replicator`는 보호 역할이라 목록에 없어도 잠그지 않지만, 목록에 없으면 점검이 미충족으로 남습니다.
+
+### D-02, D-03 공통 (계정 변경)
+
+- primary에서만 실행합니다. standby면 `outcome: no_change`, `reason_code: standby_skipped`, 종료 코드 0으로 끝납니다. primary 여부를 확인하지 못하면 종료 코드 2입니다.
+- 항상 `--accept-access-impact`가 필요합니다. 미리보기와 거부 결과에는 `consent_required: true`가 들어갑니다.
+- 보호 역할은 항상 제외합니다. 이름이 `postgres`이거나, `rolsuper` 또는 `rolreplication`이 true인 역할입니다. 미리보기에는 대상 목록과 보호 목록이 함께 나옵니다.
+- 역할 이름은 항상 큰따옴표로 인용해 SQL에 넣습니다(`quote_ident`와 같은 방식). 제어 문자가 든 이름과 63바이트가 넘는 이름은 거부합니다.
+- 백업 `pg.roles`에는 역할 이름, OID, 바꾼 속성, 변경 전·후 값을 기록합니다. 변경하기 전에 먼저 기록하므로, 중간에 실패해도 자동 복구가 되돌릴 수 있습니다.
+- 롤백은 같은 클러스터(`system_identifier`)의 현재 primary에서 합니다. hostname은 달라도 됩니다. 다음 경우에는 롤백을 거부합니다(종료 코드 3).
+  - 역할이 지워졌다 다시 만들어져 OID가 다른 경우
+  - 역할이 없는 경우
+  - 적용 뒤 값이 바뀐 경우
+- `--role`은 반복해서 지정할 수 있습니다. 잘못 지정하면 `reason_code: invalid_request`, 종료 코드 2입니다.
+- 기준값이 없으면 `reason_code: baseline_missing`, 종료 코드 2입니다.
+
+### D-02
+
+```bash
+sudo ALBATROSS_CCE_BASELINE='{"D-02":{"allowed_roles":["postgres","replicator","app"]}}' \
+  bash fix/D-02-fix.sh --apply --accept-access-impact --role old_batch
+```
+
+- 대상은 로그인 가능한 역할 중 `allowed_roles`에 없고 보호 역할도 아닌 역할입니다. `--role`을 주면 그중 일부로 좁힙니다. 대상 밖의 역할(허용·보호·로그인 불가·없는 역할)을 `--role`로 주면 거부합니다.
+- `ALTER ROLE ... NOLOGIN`으로 잠그기만 합니다. DROP과 세션 종료(`pg_terminate_backend`)는 하지 않습니다. **잠가도 이미 연결된 세션은 끊기지 않습니다.** 미리보기에 역할별 현재 접속 세션 수를 보여 줍니다.
+- **현재 접속 세션이 1개 이상인 역할은 `--role`로 이름을 직접 지정해야만 잠급니다.** 지정하지 않으면 계획에서 `in_use`로 분류합니다. 미리보기에는 "[수동] <역할>: 현재 접속 세션 N개. 사용 중인 계정이라 --role <역할> 로 직접 지정해야 잠급니다."가 나옵니다. 이런 역할이 남으면 결과는 `incomplete`(`manual_action_required`)입니다. 기준값 실수로 사용 중인 앱 계정(`albatross_app`)이 잠기는 일을 막기 위한 안전장치입니다.
+- 세션 수는 primary의 `pg_stat_activity` 기준입니다. standby에 붙은 읽기 전용 접속은 세지 않습니다. 세션이 0개로 보여도 standby에서 그 역할을 쓰는 앱이 있을 수 있으니, 잠그기 전에 standby 접속도 확인하세요. 잠금은 복제되므로 standby의 새 접속도 막힙니다.
+- check는 보호 역할을 따로 빼지 않습니다. 그래서 보호 역할이 `allowed_roles`에 없거나 `--role`로 일부만 잠그면 재점검이 미충족으로 남습니다. 이 경우 적용한 잠금은 유지하고 `incomplete`로 끝냅니다(`FIX_KEEP_PARTIAL=1`). 그렇지 않으면 재점검 실패로 잠금이 자동 롤백되어 `--role`을 쓸 수 없습니다.
+
+### D-03
+
+```bash
+sudo ALBATROSS_CCE_BASELINE='{"D-03":{"expiry_roles":["app_batch"],"max_password_days":90,"complexity":"passwordcheck"}}' \
+  bash fix/D-03-fix.sh --apply --accept-access-impact
+```
+
+- 대상은 `expiry_roles`와 `--role`로 명시한 역할의 합집합입니다. 둘 다 없으면 아무것도 바꾸지 않고 종료 코드 2입니다. 없는 역할을 `--role`로 주면 거부합니다. `expiry_roles`에 있는 역할이 이 클러스터에 없으면 안내만 합니다.
+- `VALID UNTIL`은 PostgreSQL 현재 시각에 `max_password_days`를 더한 값입니다. 다음 역할은 바꾸지 않습니다.
+  - 이미 기간 안에 만료일이 있는 역할
+  - 이미 만료된 역할: 만료일을 새로 걸면 막혀 있던 비밀번호 로그인이 다시 열리기 때문입니다.
+  - 로그인할 수 없는 역할, 저장된 비밀번호가 없는 역할
+- 보호 역할과 복잡도 정책(`passwordcheck`는 `shared_preload_libraries`와 재시작 필요, `external`은 pg_hba 수동 조치)은 안내만 합니다. 남은 조치가 있으면 적용분은 유지하고 `incomplete`, 종료 코드 1입니다.
+- 원래 만료일이 없던(NULL) 역할은 롤백할 때 `VALID UNTIL 'infinity'`로 되돌립니다. `ALTER ROLE`로는 NULL로 되돌릴 수 없고, check는 두 값을 모두 "만료 없음"으로 봅니다.
 
 ### D-08
 
@@ -157,6 +211,8 @@ python3 -m unittest discover -s tests -v        # DB 접속 없음. Python 3.6, 
 bash tests/integration/run_d08_integration.sh   # docker, postgres:16 이미지 필요
 bash tests/integration/run_d26_integration.sh
 bash tests/integration/run_d14_integration.sh
+bash tests/integration/run_d02_integration.sh
+bash tests/integration/run_d03_integration.sh
 ```
 
 이 관리 VM은 docker가 `/usr/local/bin`에 있습니다. `sudo`로 실행하면 `secure_path`에 이 경로가 없어 docker를 찾지 못합니다. 통합 테스트를 `sudo`로 실행할 때는 현재 PATH를 넘깁니다.
@@ -165,19 +221,27 @@ bash tests/integration/run_d14_integration.sh
 sudo env "PATH=$PATH" bash tests/integration/run_d08_integration.sh
 sudo env "PATH=$PATH" bash tests/integration/run_d26_integration.sh
 sudo env "PATH=$PATH" bash tests/integration/run_d14_integration.sh
+sudo env "PATH=$PATH" bash tests/integration/run_d02_integration.sh
+sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
 ```
 
 - `tests/test_fix_describe.py`: `--describe` 계약, 권한 없는 실행 거부, 스크립트 구문, `require_consent()`의 결과 필드(`consent_required`, `consent_flag`)를 확인합니다.
 - `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다. D-26의 설정 계획(기준값, context 분류, 값 정규화, 동의 판단)도 확인합니다.
 - `tests/test_fix_files.py`: 임시 디렉터리의 실제 파일로 D-14 계획(권한 마스크, 소유자, 링크, 하드링크, data_directory 밖 경로, 로그 디렉터리)과 `mode` 백업·복구를 확인합니다.
+- `tests/test_fix_pg.py`의 `PlanLockTest`, `PlanExpiryTest`, `RoleRecordTest`: D-02·D-03 대상 계산, 보호 역할, `--role` 처리, 역할 기록과 OID·값 검증, 롤백을 확인합니다.
+- `tests/test_fix_describe.py`의 `RolePlanTest`: 가짜 `pgstate`로 D-02·D-03 `fix_plan`의 bash 처리(standby 건너뛰기, `--role` 전달, 오류 코드)를 확인합니다.
 - `tests/test_fix_describe.py`의 `D14PlanTest`: 가짜 `pgstate`로 D-14 `fix_plan`의 bash 처리를 확인합니다.
 - `tests/test_fix_describe.py`의 `D26PlanTest`: 가짜 `pgstate`로 D-26 `fix_plan`의 bash 처리를 확인합니다. 계획 줄 해석, 조건부 동의, 재시작 안내, 기준값 없음 처리가 대상입니다.
 - `tests/integration/`: primary와 streaming standby 컨테이너(Patroni 없음)에서 실제 fix와 check를 실행합니다.
   - `run_d08_integration.sh`: 미리보기, 노드별 적용, 다른 노드 롤백 거부, 롤백을 확인합니다.
   - `run_d26_integration.sh`: 기준값 없음 거부, `log_statement` 동의 거부와 허용, 재시작이 필요한 설정 처리, 노드별 적용, 롤백을 확인합니다.
+  - `run_d02_integration.sh`: standby 건너뛰기, 동의 없음 거부, 미리보기(대상·보호 목록, 세션 수), 대상 밖 `--role` 거부, 세션 있는 역할(`albatross_app`, `stale1`)의 일괄 적용 제외, `--role`로 직접 지정한 경우에만 잠금과 세션 유지, standby 복제, 롤백, 전체 적용 양호, OID가 바뀐 역할의 롤백 거부를 확인합니다.
+  - `run_d03_integration.sh`: 기준값 없음·대상 명시 없음 거부, standby 건너뛰기, 동의 없음·없는 역할 거부, 미리보기, 대상에만 만료일 적용(기간 안·만료·보호·비밀번호 없음 제외), `--role` 추가와 롤백, OID가 바뀐 역할의 롤백 거부를 확인합니다.
   - `run_d14_integration.sh`: 미리보기 무변경, 권한 축소, 소유자가 다른 파일·심볼릭 링크·하드링크 건너뛰기, 로그가 더 기록된 뒤의 롤백, 정리 후 양호 판정을 확인합니다.
 
 ### 후속 작업
 
-- D-03의 새 기준값 키 `"D-03": {"expiry_roles": [...]}`를 albatross-mgmt의 `deploy/cce-baseline.policy.example.json`에 추가해야 합니다. 그 저장소는 이 작업에서 수정하지 않습니다.
+- albatross-mgmt의 `deploy/cce-baseline.policy.example.json`에 다음 두 가지를 반영해야 합니다. 그 저장소는 이 작업에서 수정하지 않습니다.
+  - D-02 `allowed_roles`를 실제 배포 계정 이름으로 바꿉니다. 지금 예시는 `["postgres", "replicator", "rewind_user", "app"]`입니다. 실제 이름은 `postgres`, `albatross_replicator`, `albatross_app`입니다. 특히 `albatross_app`이 빠지면 앱 계정이 잠금 대상이 됩니다.
+  - D-03의 새 키 `expiry_roles`를 추가합니다(`"D-03": {"expiry_roles": [...]}`).
 - albatross-mgmt는 아직 `fix/*-fix.sh`의 결과 JSON을 읽지 않습니다. 연동할 때는 `reason_code: standby_skipped`와 `incomplete`를 조치 완료로 표시하지 않도록 합니다.

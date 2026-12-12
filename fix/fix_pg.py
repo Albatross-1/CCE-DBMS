@@ -55,6 +55,10 @@ class BaselineMissing(FixError):
     """필요한 기준값이 지정되지 않음. CLI 종료 코드 2."""
 
 
+class InvalidRequest(FixError):
+    """--role 등 요청 인자가 규칙에 맞지 않음. CLI 종료 코드 2."""
+
+
 def _load_state_module():
     # python3 -I는 스크립트 디렉터리를 sys.path에 넣지 않으므로 같은 디렉터리의 파일을 경로로 불러온다.
     path = Path(__file__).resolve().with_name("fix_state.py")
@@ -71,6 +75,14 @@ def sql_literal(value):
     if not isinstance(value, str) or "\x00" in value:
         raise FixError("SQL 문자열 값이 올바르지 않습니다.")
     return "'" + value.replace("'", "''") + "'"
+
+
+def sql_identifier(name):
+    """PostgreSQL quote_ident와 같은 방식으로 식별자를 항상 큰따옴표로 감싼다."""
+    if (not isinstance(name, str) or not name or len(name.encode("utf-8")) > 63
+            or any(ord(char) < 32 for char in name)):
+        raise FixError("PostgreSQL 역할 이름이 올바르지 않습니다: {!r}".format(name))
+    return '"' + name.replace('"', '""') + '"'
 
 
 def normalized(value):
@@ -237,6 +249,46 @@ class PostgreSQL:
     def lines(self, sql):
         output = self.run(sql)
         return [line for line in output.splitlines() if line]
+
+    def roles(self):
+        """pg_로 시작하지 않는 모든 역할. valid_until은 UTC 문자열, 'infinity' 또는 None."""
+        return self.run_json(ROLES_SQL)
+
+    def alter_role(self, name, attribute, value):
+        identifier = sql_identifier(name)
+        if attribute == "rolcanlogin":
+            if not isinstance(value, bool):
+                raise FixError("rolcanlogin 값은 불리언이어야 합니다.")
+            self.run("ALTER ROLE " + identifier + (" LOGIN" if value else " NOLOGIN"), write=True)
+        elif attribute == "rolvaliduntil":
+            # NULL로 되돌리는 ALTER ROLE 구문은 없어 'infinity'를 쓴다. check는 둘 다 만료 없음으로 본다.
+            self.run("ALTER ROLE " + identifier + " VALID UNTIL " + sql_literal(value or "infinity"), write=True)
+        else:
+            raise FixError("지원하지 않는 역할 속성입니다: {}".format(attribute))
+
+    def expiry_after(self, days):
+        return self.run("SELECT " + UTC_TEXT.format("(now() + make_interval(days => {}))".format(int(days))))
+
+    def preload_libraries(self):
+        return {item.strip() for item in self.run("SELECT current_setting('shared_preload_libraries')").split(",")
+                if item.strip()}
+
+
+UTC_TEXT = "to_char({0} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"
+ROLES_SQL = """
+SELECT COALESCE(json_agg(json_build_object(
+    'name', r.rolname, 'oid', r.oid::text, 'login', r.rolcanlogin,
+    'superuser', r.rolsuper, 'replication', r.rolreplication, 'password', r.rolpassword IS NOT NULL,
+    'valid_until', CASE WHEN r.rolvaliduntil IS NULL THEN NULL
+                        WHEN NOT isfinite(r.rolvaliduntil) THEN 'infinity'
+                        ELSE """ + UTC_TEXT.format("r.rolvaliduntil") + """ END,
+    'days', CASE WHEN r.rolvaliduntil IS NULL OR NOT isfinite(r.rolvaliduntil) THEN NULL
+                 ELSE ceil(extract(epoch FROM r.rolvaliduntil - CURRENT_TIMESTAMP) / 86400) END,
+    'sessions', (SELECT count(*) FROM pg_stat_activity a
+                 WHERE a.usesysid = r.oid AND a.backend_type = 'client backend'))
+    ORDER BY r.rolname), '[]')::text
+FROM pg_authid r WHERE r.rolname !~ '^pg_'
+"""
 
 
 def local_identity():
@@ -421,6 +473,123 @@ def file_line(row):
                       octal(row["mode"]), octal(row["new_mode"]), row["reason"] or "-"])
 
 
+# D-02·D-03 역할 계획 ------------------------------------------------------------
+
+def protected_reason(role):
+    """항상 제외하는 역할: 이름이 postgres, rolsuper, rolreplication."""
+    reasons = []
+    if role["name"] == "postgres":
+        reasons.append("기본 관리 역할 postgres")
+    if role.get("superuser"):
+        reasons.append("rolsuper")
+    if role.get("replication"):
+        reasons.append("rolreplication")
+    if any(ord(char) < 32 for char in role["name"]):
+        reasons.append("이름에 제어 문자")
+    return ", ".join(reasons)
+
+
+def role_names(value, label):
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise FixError("기준값 {}는 역할 이름 목록이어야 합니다.".format(label))
+    return set(value)
+
+
+def plan_lock(roles, allowed, requested):
+    """D-02. rows: kind(target|skipped|in_use|protected|allowed), name, sessions, reason.
+
+    접속 세션이 있는 역할은 --role로 이름을 직접 지정한 경우에만 target이다. 기준값 예시의 앱 계정 이름이
+    실제 배포(albatross_app)와 달라도 사용 중인 앱 계정을 일괄 적용으로 잠그지 않기 위해서다.
+    """
+    allowed = role_names(allowed, "D-02.allowed_roles")
+    if allowed is None:
+        raise BaselineMissing("기준값 D-02.allowed_roles가 지정되지 않아 조치하지 않습니다.")
+    rows, candidates = [], []
+    for role in roles:
+        if not role["login"]:
+            continue
+        reason = protected_reason(role)
+        if reason:
+            rows.append({"kind": "protected", "role": role, "reason": reason})
+        elif role["name"] in allowed:
+            rows.append({"kind": "allowed", "role": role, "reason": "허용 목록"})
+        else:
+            candidates.append(role)
+    names = {role["name"] for role in candidates}
+    outside = set(requested) - names
+    if outside:
+        raise InvalidRequest("--role {}은(는) 잠금 대상이 아닙니다(허용·보호·로그인 불가·없는 역할). 대상: {}"
+                             .format(", ".join(sorted(outside)), ", ".join(sorted(names)) or "없음"))
+    for role in candidates:
+        if role["name"] not in requested and role.get("sessions"):
+            rows.append({"kind": "in_use", "role": role, "reason": "현재 접속 세션 {}개".format(role["sessions"])})
+        elif requested and role["name"] not in requested:
+            rows.append({"kind": "skipped", "role": role, "reason": "--role로 지정하지 않음"})
+        else:
+            rows.append({"kind": "target", "role": role, "reason": "허용 목록 밖"})
+    return rows
+
+
+def max_password_days(section):
+    days = section.get("max_password_days")
+    if days is None:
+        raise BaselineMissing("기준값 D-03.max_password_days가 지정되지 않아 조치하지 않습니다.")
+    if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        raise FixError("기준값 D-03.max_password_days는 양의 정수여야 합니다.")
+    return days
+
+
+def plan_expiry(roles, section, requested):
+    """D-03. 기준값 expiry_roles와 --role로 명시한 역할만. rows: kind, role, reason.
+
+    kind: target(만료일 설정) | ok(기간 안 만료일) | expired(이미 만료, 다시 열지 않음) | protected |
+          nologin | no_password | missing
+    """
+    days = max_password_days(section)
+    listed = role_names(section.get("expiry_roles"), "D-03.expiry_roles") or set()
+    names = listed | set(requested)
+    if not names:
+        raise BaselineMissing("기준값 D-03.expiry_roles나 --role로 지정한 역할이 없어 아무것도 바꾸지 않습니다.")
+    by_name = {role["name"]: role for role in roles}
+    unknown = set(requested) - set(by_name)
+    if unknown:
+        raise InvalidRequest("--role {}은(는) 없는 역할입니다.".format(", ".join(sorted(unknown))))
+    rows = []
+    for name in sorted(names):
+        role = by_name.get(name)
+        if role is None:
+            rows.append({"kind": "missing", "role": {"name": name, "valid_until": None, "days": None,
+                                                    "sessions": 0}, "reason": "역할이 없습니다"})
+            continue
+        reason = protected_reason(role)
+        if reason:
+            rows.append({"kind": "protected", "role": role, "reason": reason})
+        elif not role["login"]:
+            rows.append({"kind": "nologin", "role": role, "reason": "로그인할 수 없는 역할"})
+        elif not role["password"]:
+            rows.append({"kind": "no_password", "role": role, "reason": "저장된 비밀번호가 없어 만료일이 적용되지 않습니다"})
+        elif role["days"] is None or role["days"] > days:
+            rows.append({"kind": "target", "role": role, "reason": "만료일 없음" if role["days"] is None
+                         else "만료까지 {}일, 기준 {}일 초과".format(role["days"], days)})
+        elif role["days"] <= 0:
+            rows.append({"kind": "expired", "role": role, "reason": "이미 만료되어 다시 열지 않습니다"})
+        else:
+            rows.append({"kind": "ok", "role": role, "reason": "만료까지 {}일".format(role["days"])})
+    return rows
+
+
+def role_line(row):
+    role = row["role"]
+
+    def text(value):
+        value = "-" if value is None or value == "" else str(value)
+        return "".join(" " if ord(char) < 32 else char for char in value)
+    return "\t".join([row["kind"], text(role["name"]), text(role.get("sessions")), text(role.get("valid_until")),
+                      text(role.get("days")), text(row["reason"])])
+
+
 # manifest 조작 ------------------------------------------------------------------
 
 def pg_section(data):
@@ -460,6 +629,58 @@ def apply_setting(root, code, db, name, value, sleep=time.sleep):
     wait_setting(db, name, value, sleep)
 
 
+def find_role(db, name):
+    for role in db.roles():
+        if role["name"] == name:
+            return role
+    return None
+
+
+ROLE_VALUE = {"rolcanlogin": "login", "rolvaliduntil": "valid_until"}
+
+
+def apply_role(root, code, db, name, attribute, value):
+    """역할 속성 하나를 바꾸고 이름, OID, 변경 전·후 값을 기록한다(D-02 rolcanlogin, D-03 rolvaliduntil)."""
+    if attribute not in ROLE_VALUE:
+        raise FixError("지원하지 않는 역할 속성입니다: {}".format(attribute))
+    role = find_role(db, name)
+    if role is None:
+        raise FixError("역할을 찾지 못했습니다: {}".format(name))
+    if protected_reason(role):
+        raise FixError("보호 역할은 바꾸지 않습니다: {} ({})".format(name, protected_reason(role)))
+    data = fix_state.load(root, code)
+    section = pg_section(data)
+    if "node" not in section or section["node"].get("role") != "primary":
+        raise FixError("역할 변경은 primary에서만 합니다.")
+    if any(item["name"] == name and item["attribute"] == attribute for item in section["roles"]):
+        raise FixError("같은 역할 속성을 한 백업에서 두 번 바꿀 수 없습니다: {}".format(name))
+    item = {"name": name, "oid": role["oid"], "attribute": attribute,
+            "before": role[ROLE_VALUE[attribute]], "planned": value}
+    section["roles"].append(item)
+    fix_state.save(root, data)
+    db.alter_role(name, attribute, value)
+    changed = find_role(db, name)
+    if changed is None or changed["oid"] != role["oid"]:
+        raise FixError("변경 중 역할이 바뀌었습니다: {}".format(name))
+    item["after"] = changed[ROLE_VALUE[attribute]]
+    fix_state.save(root, data)
+    if item["after"] != value:
+        raise FixError("{}의 {}가 계획한 값({!r})으로 바뀌지 않았습니다({!r}).".format(
+            name, attribute, value, item["after"]))
+    return item
+
+
+def check_role_record(db, item, field="after"):
+    role = find_role(db, item["name"])
+    if role is None:
+        raise FixError("역할 {}이(가) 없어 롤백하지 않습니다.".format(item["name"]))
+    if role["oid"] != item["oid"]:
+        raise FixError("역할 {}의 OID가 백업({})과 달라({}) 롤백하지 않습니다. 역할이 지워졌다 다시 만들어졌습니다."
+                       .format(item["name"], item["oid"], role["oid"]))
+    if field and role[ROLE_VALUE[item["attribute"]]] != item.get(field):
+        raise FixError("적용 이후 역할 {}의 {}가 바뀌어 롤백하지 않습니다.".format(item["name"], item["attribute"]))
+
+
 def verify(root, code, db):
     """계획한 설정이 지금도 적용돼 있는지 확인한다."""
     data = fix_state.load(root, code)
@@ -470,6 +691,10 @@ def verify(root, code, db):
             problems.append("{}={!r}(postgresql.auto.conf {!r})".format(item["name"], current["value"], current["auto"]))
     if problems:
         raise FixError("적용한 설정이 유지되지 않았습니다: " + ", ".join(problems))
+    for item in pg_section(data)["roles"]:
+        if "after" not in item:
+            raise FixError("적용이 끝나지 않은 역할 기록입니다: {}".format(item["name"]))
+        check_role_record(db, item)
 
 
 def seal(root, code, db):
@@ -507,6 +732,10 @@ def validate(root, code, db, identity):
         now = db.setting(item["name"])
         if now["auto"] != item["auto_after"] or now["value"] != item["value_after"]:
             raise FixError("적용 이후 설정이 바뀌어 롤백하지 않습니다: {}".format(item["name"]))
+    for item in section["roles"]:
+        if "after" not in item:
+            raise FixError("적용이 끝나지 않은 역할 기록입니다: {}".format(item["name"]))
+        check_role_record(db, item)
 
 
 def restore(root, code, db, sleep=time.sleep):
@@ -519,8 +748,15 @@ def restore(root, code, db, sleep=time.sleep):
             wait_setting(db, item["name"], item["value_before"], sleep)
         except FixError as exc:
             problems.append(str(exc))
+    for item in reversed(pg_section(data)["roles"]):
+        try:
+            # OID가 다르면 다른 역할이므로 되돌리지 않는다. 값 확인은 하지 않는다(자동 복구는 적용 중 실패도 다룬다).
+            check_role_record(db, item, field=None)
+            db.alter_role(item["name"], item["attribute"], item["before"])
+        except FixError as exc:
+            problems.append(str(exc))
     if problems:
-        raise FixError("설정 복구 실패: " + " / ".join(problems))
+        raise FixError("복구 실패: " + " / ".join(problems))
 
 
 # CLI ---------------------------------------------------------------------------
@@ -554,6 +790,34 @@ def main(argv):
         for row in plan_files(info, postgres.pw_uid, postgres.pw_dir):
             print(file_line(row))
         return 0
+    if action in {"plan-lock", "plan-expiry"}:
+        requested = set(args[1:]) if args[:1] == ["--"] else set(args)
+        for name in requested:
+            sql_identifier(name)
+        roles = db.roles()
+        if action == "plan-lock":
+            rows = plan_lock(roles, baseline("D-02", "allowed_roles"), requested)
+        else:
+            raw = (os.environ.get("ALBATROSS_CCE_BASELINE") or "{}")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                raise FixError("ALBATROSS_CCE_BASELINE이 올바른 JSON이 아닙니다.") from None
+            section = data.get("D-03") if isinstance(data, dict) else None
+            section = section if isinstance(section, dict) else {}
+            rows = plan_expiry(roles, section, requested)
+            complexity = section.get("complexity")
+            if complexity == "passwordcheck" and "passwordcheck" not in db.preload_libraries():
+                rows.append({"kind": "note", "role": {"name": "-"},
+                             "reason": "복잡도 정책 passwordcheck가 shared_preload_libraries에 없습니다. "
+                                       "DCS에 추가하고 재시작해야 하므로 자동으로 바꾸지 않습니다"})
+            elif complexity == "external":
+                rows.append({"kind": "note", "role": {"name": "-"},
+                             "reason": "복잡도 정책 external: 비밀번호 방식(md5·scram-sha-256·password) 원격 규칙을 "
+                                       "외부 인증으로 바꾸는 일은 pg_hba(Patroni) 수동 조치입니다"})
+        for row in rows:
+            print(role_line(row))
+        return 0
     if action == "plan-settings":
         code, key = args
         for row in plan_settings(db, code, key, baseline(code, key)):
@@ -565,6 +829,11 @@ def main(argv):
         begin(root, code, db, local_identity())
     elif action == "set":
         apply_setting(root, code, db, args[2], args[3])
+    elif action == "lock":
+        apply_role(root, code, db, args[2], "rolcanlogin", False)
+    elif action == "expire":
+        days = max_password_days({"max_password_days": baseline("D-03", "max_password_days")})
+        apply_role(root, code, db, args[2], "rolvaliduntil", db.expiry_after(days))
     elif action == "verify":
         verify(root, code, db)
     elif action == "seal":
@@ -584,6 +853,9 @@ if __name__ == "__main__":
     except BaselineMissing as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(2)
+    except InvalidRequest as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(4)
     except (FixError, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(3)

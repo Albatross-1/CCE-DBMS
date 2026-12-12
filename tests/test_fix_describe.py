@@ -347,5 +347,118 @@ declare -p FILES MODES OWNERS >&2
         self.assertEqual((rc, report["outcome"]), (2, "rejected"))
 
 
+class RolePlanTest(unittest.TestCase):
+    """D-02·D-03 fix_plan의 bash 처리를 가짜 pgstate로 확인한다(root·DB 없음)."""
+
+    SCRIPT = r"""
+source "$1/fix/$2-fix.sh"
+pgstate() {
+    case $1 in
+        node) printf '%s\t7000\tdb-a\n' "$NODE_ROLE" ;;
+        plan-lock|plan-expiry)
+            shift
+            printf '%s\n' "$*" > "$ARGS_FILE"
+            [[ $PLAN_RC == 0 ]] || { echo "$PLAN_MESSAGE" >&2; return "$PLAN_RC"; }
+            printf '%b' "$PLAN" ;;
+        *) return 3 ;;
+    esac
+}
+exec {REPORT_FD}>&1
+trap report EXIT
+OPERATION=dry-run
+shift 2
+while (( $# )); do OPTION_USED=1; fix_option "$@"; shift "$OPTION_USED"; done
+fix_plan
+OUTCOME=planned REASON=dry_run
+[[ -z $FIX_SKIP_REASON ]] || { OUTCOME=no_change; REASON=$FIX_SKIP_REASON; }
+declare -p TARGETS >&2
+"""
+
+    def run_plan(self, code, plan="", role="primary", rc=0, message="", args=()):
+        with tempfile.TemporaryDirectory() as directory:
+            fix = Path(directory) / "fix"
+            fix.mkdir()
+            for path in (ROOT / "fix").iterdir():
+                if path.suffix in {".sh", ".py"}:
+                    text = path.read_text()
+                    if path.name == code + "-fix.sh":
+                        text = text.rstrip()[:-len('fix_main "$@"')]
+                    (fix / path.name).write_text(text)
+            args_file = Path(directory) / "args"
+            env = dict(os.environ, PLAN=plan, NODE_ROLE=role, PLAN_RC=str(rc), PLAN_MESSAGE=message,
+                       ARGS_FILE=str(args_file))
+            result = subprocess.run(["bash", "-c", self.SCRIPT, "test", directory, code] + list(args),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+            passed = args_file.read_text() if args_file.exists() else None
+        return result.returncode, json.loads(result.stdout), result.stderr, passed
+
+    LOCK = (r"protected\tpostgres\t1\t-\t-\t기본 관리 역할 postgres, rolsuper\n"
+            r"protected\treplicator\t2\t-\t-\trolreplication\n"
+            r"allowed\tapp\t5\t-\t-\t허용 목록\n"
+            r"target\tstale one\t2\t-\t-\t허용 목록 밖\n"
+            r"skipped\tstale2\t0\t-\t-\t--role로 지정하지 않음\n"
+            r"in_use\talbatross_app\t4\t-\t-\t현재 접속 세션 4개\n")
+
+    def test_d02_preview_lists_targets_protected_and_sessions(self):
+        rc, report, stderr, passed = self.run_plan("D-02", self.LOCK, args=("--role", "stale one"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(passed, "-- stale one\n")
+        self.assertEqual(report["plan"], ["stale one: LOGIN -> NOLOGIN (현재 접속 세션 2개는 유지)"])
+        self.assertIn('declare -a TARGETS=([0]="stale one")', stderr)
+        message = report["message"]
+        self.assertIn("보호 역할(항상 제외) 2개: postgres(기본 관리 역할 postgres, rolsuper) replicator(rolreplication)", message)
+        self.assertIn("허용 목록 역할 1개: app", message)
+        self.assertIn("--role로 제외한 대상 1개: stale2", message)
+        self.assertIn("이미 연결된 세션은 끊기지 않습니다(대상 역할의 현재 세션 2개)", message)
+        self.assertIn("[수동] albatross_app: 현재 접속 세션 4개. 사용 중인 계정이라 --role albatross_app 로 "
+                      "직접 지정해야 잠급니다.", message)
+        self.assertIn("사용 중이라 잠그지 않은 역할 1개: albatross_app", message)
+        self.assertNotIn("albatross_app", " ".join(report["plan"]))
+        self.assertEqual((report["consent_required"], report["consent_flag"]), (True, CONSENT))
+
+    def test_standby_is_skipped_before_planning(self):
+        for code in ("D-02", "D-03"):
+            with self.subTest(code=code):
+                rc, report, _, passed = self.run_plan(code, self.LOCK, role="standby")
+                self.assertEqual((rc, report["outcome"], report["reason_code"]), (0, "no_change", "standby_skipped"))
+                self.assertIsNone(passed)
+                self.assertEqual(report["plan"], [])
+
+    def test_unknown_node_role_is_rejected(self):
+        rc, report, _, _ = self.run_plan("D-02", self.LOCK, role="unknown")
+        self.assertEqual((rc, report["outcome"]), (2, "rejected"))
+
+    def test_plan_errors_map_to_exit_2(self):
+        for code in ("D-02", "D-03"):
+            for plan_rc, reason in ((2, "baseline_missing"), (4, "invalid_request")):
+                with self.subTest(code=code, rc=plan_rc):
+                    rc, report, _, _ = self.run_plan(code, rc=plan_rc, message="사유 메시지")
+                    self.assertEqual((rc, report["outcome"], report["reason_code"]), (2, "rejected", reason))
+                    self.assertIn("사유 메시지", report["message"])
+
+    def test_d03_preview(self):
+        plan = (r"target\tapp\t3\t-\t-\t만료일 없음\n"
+                r"target\tsvc_long\t0\t2030-01-01 00:00:00.000000+00\t1000\t만료까지 1000일, 기준 90일 초과\n"
+                r"ok\tsvc_ok\t0\t2027-01-01 00:00:00.000000+00\t20\t만료까지 20일\n"
+                r"expired\tsvc_old\t0\t2026-01-01 00:00:00.000000+00\t-5\t이미 만료되어 다시 열지 않습니다\n"
+                r"protected\tpostgres\t1\t-\t-\t기본 관리 역할 postgres\n"
+                r"note\t-\t-\t-\t-\t복잡도 정책 passwordcheck가 shared_preload_libraries에 없습니다\n")
+        rc, report, stderr, passed = self.run_plan("D-03", plan, args=("--role", "app"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(passed, "-- app\n")
+        self.assertEqual(report["plan"], [
+            "app: VALID UNTIL 없음 -> 현재 시각 + max_password_days (만료일 없음)",
+            "svc_long: VALID UNTIL 2030-01-01 00:00:00.000000+00 -> 현재 시각 + max_password_days "
+            "(만료까지 1000일, 기준 90일 초과)"])
+        self.assertIn('declare -a TARGETS=([0]="app" [1]="svc_long")', stderr)
+        self.assertIn("[수동] svc_old: 이미 만료되어 다시 열지 않습니다", report["message"])
+        self.assertIn("[수동] postgres: 보호 역할", report["message"])
+        self.assertIn("[수동] 복잡도 정책 passwordcheck", report["message"])
+
+    def test_role_option_requires_value(self):
+        rc, report, _, _ = self.run_plan("D-02", self.LOCK, args=("--role",))
+        self.assertEqual((rc, report["outcome"]), (2, "rejected"))
+
+
 if __name__ == "__main__":
     unittest.main()

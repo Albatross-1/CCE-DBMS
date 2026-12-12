@@ -36,6 +36,7 @@ NOT_RELOADED=0
 CONSENT=0
 # 이번 실행의 계획에 동의가 필요한지. 결과 JSON의 consent_required/consent_flag로 내보낸다.
 CONSENT_REQUIRED=false
+if [[ ${FIX_REQUIRES_CONSENT:-0} == 1 ]]; then CONSENT_REQUIRED=true; fi
 BACKUP_ID=
 BACKUP=
 BEFORE_CHECK=
@@ -128,7 +129,6 @@ fix_main() {
     fi
 
     local requested= backup_root=${BACKUP_ROOT:-/var/backups/kisa}
-    if [[ ${FIX_REQUIRES_CONSENT:-0} == 1 ]]; then CONSENT_REQUIRED=true; fi
     exec {REPORT_FD}>&1
     trap report EXIT
     while (( $# )); do
