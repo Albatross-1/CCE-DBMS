@@ -11,6 +11,7 @@ manifest.json의 "pg" 구역
 """
 import importlib.util
 import json
+import os
 import re
 import socket
 import subprocess
@@ -22,14 +23,34 @@ SOCKET_DIR = "/var/run/postgresql"
 PORT = "5432"
 UNIT = re.compile(r"(?:postgresql(?:-[0-9]+|@[\w.-]*)?|patroni(?:@[\w.-]*)?)\.service")
 SETTING_NAME = re.compile(r"[a-z_][a-z0-9_.]{0,62}")
-# reload로 바뀌는 설정만 다룬다. postmaster 설정은 재시작이 필요해 자동 조치하지 않는다.
-RELOADABLE = {"sighup", "superuser", "user"}
+# reload로 바뀌는 설정만 다룬다. backend·superuser-backend는 reload 뒤 새 접속부터 적용된다.
+# postmaster(logging_collector 등)와 internal은 재시작이 필요하거나 바꿀 수 없어 자동 조치하지 않는다.
+RELOADABLE = {"sighup", "superuser", "user", "backend", "superuser-backend"}
+# 이 값으로 바꾸면 비밀번호가 든 문장(ALTER ROLE ... PASSWORD)이 로그에 남을 수 있어 동의가 필요하다.
+# mod는 ddl을 포함한다.
+CONSENT_VALUES = {"log_statement": {"ddl", "mod", "all"}}
+# -1이 아니면 기준 시간을 넘긴 문장 전체가 로그에 남는다.
+CONSENT_UNLESS_DISABLED = {"log_min_duration_statement"}
+NUMERIC = {"integer", "real"}
+# PostgreSQL GUC 단위(대소문자 구분). 값은 같은 표의 기본 크기 배수.
+MEMORY_UNITS = {"B": 1, "kB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+TIME_UNITS = {"us": 0.001, "ms": 1.0, "s": 1000.0, "min": 60000.0, "h": 3600000.0, "d": 86400000.0}
+NUMBER = re.compile(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z]+)?")
+BOOL_WORDS = {"on": "on", "true": "on", "yes": "on", "1": "on", "off": "off", "false": "off", "no": "off", "0": "off"}
 RELOAD_WAIT = 0.5
 RELOAD_TRIES = 20
 
 
 class FixError(Exception):
     pass
+
+
+class SettingMissing(FixError):
+    """pg_settings에 없는 설정(확장 미적재 등)."""
+
+
+class BaselineMissing(FixError):
+    """필요한 기준값이 지정되지 않음. CLI 종료 코드 2."""
 
 
 def _load_state_module():
@@ -48,6 +69,75 @@ def sql_literal(value):
     if not isinstance(value, str) or "\x00" in value:
         raise FixError("SQL 문자열 값이 올바르지 않습니다.")
     return "'" + value.replace("'", "''") + "'"
+
+
+def normalized(value):
+    """check 스크립트와 같은 비교 규칙: 앞뒤 공백 제거, 소문자."""
+    return None if value is None else str(value).strip().lower()
+
+
+def same(left, right):
+    return normalized(left) == normalized(right)
+
+
+def policy_value(name, value):
+    """기준값을 ALTER SYSTEM에 넘길 문자열로 바꾼다. JSON 불리언은 on/off.
+
+    문자열은 그대로 쓴다(log_line_prefix 끝 공백 등). 공백·대소문자 정규화는 비교할 때만 한다.
+    """
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str) and value.strip() and not any(ord(char) < 32 for char in value):
+        return value
+    raise FixError("기준값 {}의 값은 비어 있지 않은 문자열, 숫자 또는 불리언이어야 합니다.".format(name))
+
+
+def unit_scale(unit):
+    """pg_settings.unit(예: ms, min, kB, 8kB)을 (단위 표, 기본 크기)로 바꾼다."""
+    match = re.fullmatch(r"(\d*)([A-Za-z]+)", unit or "")
+    if match:
+        multiple = int(match.group(1) or 1)
+        for table in (MEMORY_UNITS, TIME_UNITS):
+            if match.group(2) in table:
+                return table, multiple * table[match.group(2)]
+    raise FixError("해석할 수 없는 설정 단위입니다: {!r}".format(unit))
+
+
+def to_base(value, unit, vartype):
+    """기준값 문자열을 pg_settings.setting과 같은 기본 단위 숫자로 바꾼다(PostgreSQL 단위 규칙)."""
+    match = NUMBER.fullmatch(str(value).strip())
+    if not match:
+        raise FixError("숫자 설정값 형식이 아닙니다: {!r}".format(value))
+    number, token = float(match.group(1)), match.group(2)
+    if token:
+        if not unit:
+            raise FixError("단위가 없는 설정에 단위를 쓸 수 없습니다: {!r}".format(value))
+        table, base = unit_scale(unit)
+        if token not in table:
+            raise FixError("단위 {}는 이 설정(단위 {})에 쓸 수 없습니다: {!r}".format(token, unit, value))
+        number = number * table[token] / base
+    return float(round(number)) if vartype == "integer" else number
+
+
+def matches(current, target):
+    """현재 설정이 기준값과 같은 값인지. 숫자는 pg_settings.setting과 unit으로, 불리언은 on/off로 비교한다."""
+    vartype = current.get("vartype")
+    if vartype in NUMERIC:
+        actual = float(current["raw"])
+        return abs(to_base(target, current.get("unit"), vartype) - actual) <= 1e-9 * max(1.0, abs(actual))
+    if vartype == "bool":
+        return BOOL_WORDS.get(normalized(target)) == normalized(current["raw"])
+    return same(current["value"], target)
+
+
+def needs_consent(name, target, current):
+    if normalized(target) in CONSENT_VALUES.get(name, set()):
+        return True
+    if name in CONSENT_UNLESS_DISABLED:
+        return to_base(target, current.get("unit"), current.get("vartype") or "integer") != -1
+    return False
 
 
 def setting_name(name):
@@ -117,14 +207,18 @@ class PostgreSQL:
             " 'value', current_setting(" + literal + ", true),"
             " 'context', (SELECT context FROM pg_settings WHERE name = " + literal + "),"
             " 'pending_restart', (SELECT pending_restart FROM pg_settings WHERE name = " + literal + "),"
+            " 'raw', (SELECT setting FROM pg_settings WHERE name = " + literal + "),"
+            " 'unit', (SELECT unit FROM pg_settings WHERE name = " + literal + "),"
+            " 'vartype', (SELECT vartype FROM pg_settings WHERE name = " + literal + "),"
             " 'auto', (SELECT setting FROM pg_file_settings"
             "          WHERE name = " + literal + " AND error IS NULL"
             "            AND sourcefile = current_setting('data_directory') || '/postgresql.auto.conf'"
             "          ORDER BY seqno DESC LIMIT 1))::text")
         if not data["exists"]:
-            raise FixError("PostgreSQL 설정을 찾지 못했습니다: {}".format(name))
+            raise SettingMissing("PostgreSQL 설정을 찾지 못했습니다: {}".format(name))
         return {"value": data["value"], "auto": data["auto"], "context": data["context"],
-                "pending_restart": bool(data["pending_restart"])}
+                "pending_restart": bool(data["pending_restart"]), "raw": data["raw"],
+                "unit": data["unit"], "vartype": data["vartype"]}
 
     def alter_system(self, name, value):
         """value가 None이면 RESET한다. ALTER SYSTEM은 트랜잭션 밖에서 단독으로 실행해야 한다."""
@@ -157,11 +251,70 @@ def wait_setting(db, name, expected, sleep=time.sleep):
     current = None
     for _ in range(RELOAD_TRIES):
         current = db.setting(name)
-        if current["value"] == expected:
+        if matches(current, expected):
             return current
         sleep(RELOAD_WAIT)
     raise FixError("reload 후에도 {}가 {!r}입니다(기대값 {!r}). 기동 인자나 다른 설정이 우선하는지 확인하세요."
                    .format(name, current["value"] if current else None, expected))
+
+
+# 기준값과 계획 ------------------------------------------------------------------
+
+def baseline(code, key, environ=None):
+    """check와 같은 ALBATROSS_CCE_BASELINE에서 항목의 값을 읽는다. 없으면 None."""
+    raw = (os.environ if environ is None else environ).get("ALBATROSS_CCE_BASELINE") or "{}"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise FixError("ALBATROSS_CCE_BASELINE이 올바른 JSON이 아닙니다.") from None
+    section = data.get(code) if isinstance(data, dict) else None
+    return section.get(key) if isinstance(section, dict) else None
+
+
+def plan_settings(db, code, key, required):
+    """기준값에 명시한 설정마다 처리 방식을 정한다. 기본값은 스스로 정하지 않는다.
+
+    status: ok(이미 같음) | set(ALTER SYSTEM + reload) | restart(재시작 필요, 바꾸지 않음) | missing(설정 없음)
+    notation: 숫자·불리언 설정에서 기준값 표기가 SHOW 표시값과 다를 수 있음. check는 표시값을 문자열로 비교한다.
+    """
+    if required is None:
+        raise BaselineMissing("기준값 {}.{}가 지정되지 않아 조치하지 않습니다.".format(code, key))
+    if not isinstance(required, dict):
+        raise FixError("기준값 {}.{}는 '설정 이름: 값' 형식이어야 합니다.".format(code, key))
+    rows = []
+    for name in sorted(required):
+        setting_name(name)
+        target = policy_value(name, required[name])
+        row = {"name": name, "target": target, "current": None, "context": "-",
+               "pending_restart": False, "consent": False, "notation": False}
+        try:
+            current = db.setting(name)
+        except SettingMissing:
+            row["status"] = "missing"
+            rows.append(row)
+            continue
+        row.update(current=current["value"], context=current["context"],
+                   pending_restart=current["pending_restart"])
+        if matches(current, target):
+            row["status"] = "ok"
+            row["notation"] = not same(current["value"], target)
+        elif current["context"] in RELOADABLE:
+            row["status"] = "set"
+            row["consent"] = needs_consent(name, target, current)
+            row["notation"] = current.get("vartype") in NUMERIC | {"bool"}
+        else:
+            row["status"] = "restart"
+        rows.append(row)
+    return rows
+
+
+def plan_line(row):
+    def text(value):
+        value = "-" if value is None or value == "" else str(value)
+        return value.replace("\t", " ").replace("\n", " ")
+    return "\t".join([row["name"], text(row["current"]), text(row["target"]), text(row["context"]),
+                      "true" if row["pending_restart"] else "false", row["status"],
+                      "true" if row["consent"] else "false", "true" if row["notation"] else "false"])
 
 
 # manifest 조작 ------------------------------------------------------------------
@@ -209,7 +362,7 @@ def verify(root, code, db):
     problems = []
     for item in pg_section(data)["settings"]:
         current = db.setting(item["name"])
-        if current["auto"] != item["value"] or current["value"] != item["value"]:
+        if not same(current["auto"], item["value"]) or not matches(current, item["value"]):
             problems.append("{}={!r}(postgresql.auto.conf {!r})".format(item["name"], current["value"], current["auto"]))
     if problems:
         raise FixError("적용한 설정이 유지되지 않았습니다: " + ", ".join(problems))
@@ -284,6 +437,11 @@ def main(argv):
         for line in db.lines(args[0]):
             print(line)
         return 0
+    if action == "plan-settings":
+        code, key = args
+        for row in plan_settings(db, code, key, baseline(code, key)):
+            print(plan_line(row))
+        return 0
     root, code = Path(args[0]), args[1]
     fix_state.private(root)
     if action == "begin":
@@ -306,6 +464,9 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
+    except BaselineMissing as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
     except (FixError, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(3)

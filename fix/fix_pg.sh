@@ -8,6 +8,8 @@ PG_HOST=
 # 설정을 /etc/albatross/db-ha/patroni.yml에, Patroni를 /opt/albatross-patroni venv에 설치한다.
 PATRONI_CONFIG_HINT=/etc/albatross/db-ha/patroni.yml
 PATRONICTL_HINT=/opt/albatross-patroni/bin/patronictl
+# albatross-mgmt templates/telegraf.conf.j2는 PostgreSQL 로그를 journald(journalctl)에서 읽어 Loki로 보낸다.
+PG_TELEGRAF_NOTE='[주의] logging_collector=on이면 PostgreSQL 로그가 journald 대신 log_directory 파일로 가서 Telegraf→Loki 수집이 끊깁니다. 켜기 전에 Telegraf 수집 경로(파일 tail)를 먼저 바꾸세요.'
 
 pgstate() { python3 -I -B "$PG_TOOL" "$@"; }
 
@@ -43,10 +45,19 @@ pg_set_setting() {
     log "[적용] $1 = $2 (이 노드 postgresql.auto.conf, reload)"
 }
 
+# 안내 명령에 넣을 값을 사람이 읽고 복사하기 쉽게 인용한다. 끝 공백이 보이도록 작은따옴표를 쓴다.
+pg_shell_quote() {
+    if [[ $1 =~ ^[A-Za-z0-9_.,:=/@%+-]+$ ]]; then
+        REPLY=$1
+    else
+        REPLY="'${1//\'/\'\\\'\'}'"
+    fi
+}
+
 # ALTER SYSTEM은 복제되지 않는다. 클러스터 전체 영구 반영 방법을 안내한다.
 pg_dcs_hint() {
     local pairs=() arg
-    for arg in "$@"; do pairs+=(-p "$arg"); done
+    for arg in "$@"; do pg_shell_quote "$arg"; pairs+=(-p "$REPLY"); done
     log "[영구 반영] ALTER SYSTEM 값은 이 노드의 postgresql.auto.conf에만 저장됩니다. 모든 노드에서 이 스크립트를 실행하고,"
     log "  failover 뒤에도 유지되도록 운영자가 Patroni DCS의 postgresql.parameters에도 넣으세요. 예:"
     log "  sudo $PATRONICTL_HINT -c $PATRONI_CONFIG_HINT edit-config ${pairs[*]}"
@@ -59,6 +70,16 @@ pg_logged() {
     output=$(pgstate "$@" 2>&1) && return 0
     log "[오류] $output"
     return 3
+}
+
+# 재시작이 필요한 설정. 스크립트는 바꾸지도 재시작하지도 않는다.
+pg_restart_hint() {
+    local pairs=() arg
+    for arg in "$@"; do pg_shell_quote "$arg"; pairs+=(-p "$REPLY"); done
+    log "[재시작 필요] pending_restart: $* — reload로 적용되지 않아 바꾸지 않았습니다. 운영자가 DCS에 넣고 점검 창에 재시작합니다."
+    log "  sudo $PATRONICTL_HINT -c $PATRONI_CONFIG_HINT edit-config ${pairs[*]}"
+    log "  sudo $PATRONICTL_HINT -c $PATRONI_CONFIG_HINT restart <클러스터 이름> --pending"
+    if [[ " $* " == *" logging_collector="* ]]; then log "  $PG_TELEGRAF_NOTE"; fi
 }
 
 fix_backup_init() { pg_logged begin "$BACKUP" "$CODE"; }

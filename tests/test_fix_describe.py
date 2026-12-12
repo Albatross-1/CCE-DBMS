@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,6 +176,118 @@ if [[ $4 == needed ]]; then require_consent 'log_statement를 ddl로 바꿉니�
                 rc, report = self.run_case(operation, "0", "none")
                 self.assertEqual(rc, 0)
                 self.assertEqual((report["consent_required"], report["consent_flag"]), (False, None))
+
+
+class D26PlanTest(unittest.TestCase):
+    """D-26 fix_plan의 bash 처리(계획 줄 해석, 조건부 동의, 재시작 안내)를 가짜 pgstate로 확인한다."""
+
+    SCRIPT = r"""
+source "$1/fix/D-26-fix.sh"
+pgstate() {
+    case $1 in
+        node) printf 'primary\t7000\tdb-a\n' ;;
+        plan-settings)
+            [[ $PLAN != missing ]] || { echo '기준값 D-26.required_settings가 지정되지 않아 조치하지 않습니다.' >&2; return 2; }
+            printf '%b' "$PLAN" ;;
+        setting) printf '%s\t-\tpostmaster\tfalse\n' "$COLLECTOR" ;;
+        *) return 3 ;;
+    esac
+}
+exec {REPORT_FD}>&1
+trap report EXIT
+OPERATION=$2
+CONSENT=$3
+fix_plan
+OUTCOME=planned REASON=dry_run
+declare -p SET_VALUES >&2
+"""
+
+    def run_plan(self, plan, operation="dry-run", consent="0", collector="on"):
+        with tempfile.TemporaryDirectory() as directory:
+            fix = Path(directory) / "fix"
+            fix.mkdir()
+            for path in (ROOT / "fix").iterdir():
+                if path.suffix in {".sh", ".py"}:
+                    text = path.read_text()
+                    if path.name == "D-26-fix.sh":
+                        self.assertTrue(text.rstrip().endswith('fix_main "$@"'))
+                        text = text.rstrip()[:-len('fix_main "$@"')]
+                    (fix / path.name).write_text(text)
+            env = dict(os.environ, PLAN=plan, COLLECTOR=collector)
+            result = subprocess.run(["bash", "-c", self.SCRIPT, "test", directory, operation, consent],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+        self.stderr = result.stderr
+        return result.returncode, json.loads(result.stdout)
+
+    LOG_STATEMENT = r"log_statement\tnone\tddl\tsuperuser\tfalse\tset\ttrue\tfalse\n"
+    CONNECTIONS = r"log_connections\toff\ton\tsuperuser-backend\tfalse\tset\tfalse\tfalse\n"
+    COLLECTOR = r"logging_collector\toff\ton\tpostmaster\tfalse\trestart\tfalse\tfalse\n"
+    PREFIX = r"log_line_prefix\t%m\t%m [%p] \tsighup\tfalse\tset\tfalse\tfalse\n"
+    ROTATION = r"log_rotation_age\t1min\t60s\tsighup\tfalse\tok\tfalse\ttrue\n"
+
+    def test_preview_lists_changes_and_requires_consent(self):
+        rc, report = self.run_plan(self.CONNECTIONS + self.LOG_STATEMENT)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(report["plan"]), 2)
+        self.assertTrue(report["plan"][1].startswith("log_statement: none -> ddl"))
+        self.assertEqual((report["consent_required"], report["consent_flag"]), (True, CONSENT))
+        self.assertIn("Loki", report["message"])
+        self.assertIn("/opt/albatross-patroni/bin/patronictl -c /etc/albatross/db-ha/patroni.yml edit-config"
+                      " -p log_connections=on -p log_statement=ddl", report["message"])
+
+    def test_apply_without_consent_is_rejected(self):
+        rc, report = self.run_plan(self.LOG_STATEMENT, operation="apply")
+        self.assertEqual((rc, report["outcome"], report["reason_code"]), (2, "rejected", "consent_required"))
+        self.assertTrue(report["consent_required"])
+        rc, report = self.run_plan(self.LOG_STATEMENT, operation="apply", consent="1")
+        self.assertEqual((rc, report["outcome"]), (0, "planned"))
+
+    def test_changes_without_log_statement_need_no_consent(self):
+        rc, report = self.run_plan(self.CONNECTIONS, operation="apply")
+        self.assertEqual(rc, 0)
+        self.assertEqual((report["consent_required"], report["consent_flag"]), (False, None))
+
+    def test_restart_setting_is_only_guided(self):
+        rc, report = self.run_plan(self.COLLECTOR, collector="off")
+        self.assertEqual((rc, report["plan"]), (0, []))
+        self.assertIn("pending_restart: logging_collector=on", report["message"])
+        self.assertIn("restart <클러스터 이름> --pending", report["message"])
+        self.assertIn("Telegraf→Loki 수집이 끊깁니다", report["message"])
+
+    def test_trailing_space_reaches_apply_values(self):
+        rc, report = self.run_plan(self.PREFIX)
+        self.assertEqual(rc, 0)
+        self.assertIn('declare -a SET_VALUES=([0]="%m [%p] ")', self.stderr)
+        self.assertIn("%m [%p]  (이 노드", report["plan"][0])
+        self.assertIn("edit-config -p 'log_line_prefix=%m [%p] '\n", report["message"])
+
+    def test_hint_quoting_round_trips_through_shell(self):
+        script = 'source "$1/fix/fix_common.sh"; source "$1/fix/fix_pg.sh"; pg_shell_quote "$2"; printf "%s" "$REPLY"'
+        for value in ("log_statement=ddl", "log_line_prefix=%m [%p] ", "x=it's", "a=$HOME"):
+            with self.subTest(value=value):
+                quoted = subprocess.run(["bash", "-c", script, "test", str(ROOT), value], stdout=subprocess.PIPE,
+                                        universal_newlines=True, check=True).stdout
+                echoed = subprocess.run(["bash", "-c", "printf %s " + quoted], stdout=subprocess.PIPE,
+                                        universal_newlines=True, check=True).stdout
+                self.assertEqual(echoed, value)
+
+    def test_notation_difference_is_warned(self):
+        rc, report = self.run_plan(self.ROTATION)
+        self.assertEqual((rc, report["plan"]), (0, []))
+        self.assertIn("SHOW 표시값을 문자열로 비교", report["message"])
+        self.assertIn("'60s'과 현재값 '1min'은 같은 값", report["message"])
+        self.assertNotIn("[수동] 점검은 logging_collector=on", report["message"])
+
+    def test_logging_collector_off_outside_baseline_is_guided_not_set(self):
+        rc, report = self.run_plan(self.CONNECTIONS, collector="off")
+        self.assertEqual(len(report["plan"]), 1)
+        self.assertIn("[수동] 점검은 logging_collector=on을 요구합니다(현재 off)", report["message"])
+        self.assertIn("Telegraf→Loki 수집이 끊깁니다", report["message"])
+
+    def test_missing_baseline_exits_2(self):
+        rc, report = self.run_plan("missing", operation="apply", consent="1")
+        self.assertEqual((rc, report["outcome"], report["reason_code"]), (2, "rejected", "baseline_missing"))
+        self.assertIn("기준값 D-26.required_settings", report["message"])
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 | D-14 | 자동: 주요 파일 권한 비트 축소 | 없음 | 노드마다 | 예정 |
 | D-20 | 수동 안내(manual_only) | - | - | 예정 |
 | D-25 | 수동 안내(manual_only) | - | - | 예정 |
-| D-26 | 자동: 기준값 `required_settings` 중 reload 가능한 설정 | 조건부: `log_statement`를 `ddl`·`all`로 바꿀 때만 | 노드마다 | 예정 |
+| D-26 | 자동: 기준값 `required_settings` 중 reload 가능한 설정 | 조건부: `log_statement`를 `ddl`·`mod`·`all`로, `log_min_duration_statement`를 `-1`이 아닌 값으로 바꿀 때만 | 노드마다 | **구현** |
 
 - **D-10을 수동 안내로 두는 이유:** `cce_remediation_requirements.json`은 D-10에 `postgresql_setting`과 `managed_block`을 허용하지만, Patroni 환경에서는 둘 다 쓸 수 없습니다. `listen_addresses`는 Patroni가 `postgresql.listen` 값으로 기동 인자에 넣기 때문에 `ALTER SYSTEM`보다 우선합니다. `pg_hba.conf`도 Patroni가 관리하며, 이 저장소의 조치 스크립트는 이 파일을 직접 고치지 않습니다. 그래서 허용 CIDR 밖의 규칙은 `patroni.yml`이나 `patronictl edit-config`의 `pg_hba` 값을 운영자가 고치도록 안내합니다.
 - **D-01을 수동 안내로 두는 이유:** `postgres`를 NOLOGIN으로 바꾸면 Patroni가 멈춥니다. 비밀번호를 정하려면 비밀 값이 필요하고, trust 규칙을 지우려면 `pg_hba`를 고쳐야 합니다.
@@ -95,10 +95,28 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 - 실행 중인 노드의 `password_encryption`을 `scram-sha-256`으로 바꿉니다. primary와 standby 모두에서 실행합니다.
 - SCRAM이 아닌 저장 비밀번호는 바꾸지 않습니다. 해당 역할 이름과 재설정 방법만 안내합니다. 비밀번호는 primary에서 psql의 `\password <역할>`로 재설정합니다. `ALTER ROLE ... PASSWORD '평문'`은 로그에 남을 수 있습니다.
 
-### D-26 주의 (예정)
+### D-26
+
+```bash
+sudo ALBATROSS_CCE_BASELINE='{"D-26":{"required_settings":{"log_connections":"on","log_disconnections":"on","log_statement":"ddl"}}}' \
+  bash fix/D-26-fix.sh --dry-run
+```
+
+- 처리 방식은 `pg_settings.context`로 정합니다.
+  - `sighup`, `superuser`, `user`, `backend`, `superuser-backend`: 이 노드에 `ALTER SYSTEM`과 reload로 적용합니다. `backend`류(`log_connections`, `log_disconnections`)는 reload 뒤 새 접속부터 적용됩니다.
+  - `postmaster`(`logging_collector` 등)와 `internal`: 바꾸지 않습니다. 결과의 `message`에 `[재시작 필요] pending_restart: 이름=값`, DCS 반영 명령, `patronictl restart <클러스터 이름> --pending` 예시를 남깁니다. 재점검이 미충족이면 `outcome: incomplete`입니다.
+  - `pg_settings`에 없는 설정(확장 미적재 등): 수동 조치로 남깁니다.
+- 적용할 값은 기준값 문자열을 그대로 씁니다. 예를 들어 `log_line_prefix`의 끝 공백도 유지합니다. JSON 불리언은 `on`/`off`, 숫자는 문자열로 바꿉니다. 빈 값과 제어 문자가 든 값은 거부합니다.
+- 현재 값과 기준값을 비교하는 방식은 설정 종류에 따라 다릅니다.
+  - 숫자 설정(`integer`, `real`): `pg_settings.setting`(단위 없는 원래 값)과 `unit`으로 비교합니다. 기준값을 PostgreSQL 단위 규칙(`us`, `ms`, `s`, `min`, `h`, `d`, `B`, `kB`, `MB`, `GB`, `TB`)으로 기본 단위로 바꿔 비교하므로 `60s`와 `1min`은 같은 값입니다. 적용 후 확인도 같은 방식이라, 표기가 달라도 자동 롤백되지 않습니다. 설정에 맞지 않는 단위(예: 시간 설정에 `10MB`)는 거부합니다.
+  - 불리언: `on`/`true`/`yes`/`1`과 `off`/`false`/`no`/`0`을 같은 값으로 봅니다.
+  - 그 밖의 설정: check와 같이 앞뒤 공백을 지우고 소문자로 바꿔 비교합니다.
+- check(`check/D-26.sh`)는 SHOW 표시값을 문자열로 비교합니다. 그래서 기준값을 `60s`로 적으면 PostgreSQL이 `1min`으로 표시해 점검이 미충족으로 남습니다. 이런 경우 미리보기와 결과 `message`에 `[주의]`를 남깁니다. 기준값은 PostgreSQL 표시 형식(예: `1min`, `10MB`, `on`)으로 적습니다.
+- 점검은 `logging_collector=on`을 항상 요구합니다. 기준값에 이 설정이 없으면 스크립트가 따로 정하지 않고 안내만 합니다.
+- **logging_collector를 켜기 전 주의:** 지금 Telegraf는 PostgreSQL 로그를 journald에서 읽어 Loki로 보냅니다. albatross-mgmt `ansible/deployment/templates/telegraf.conf.j2`의 `inputs.execd`가 `journalctl`로 `telegraf_log_units`의 유닛 로그를 읽습니다. `logging_collector=on`이 되면 PostgreSQL 로그가 journald 대신 `log_directory`의 파일로 가서 Loki에서 PostgreSQL 로그가 끊깁니다. 켜기 전에 Telegraf 수집 경로를 먼저 바꿔야 합니다(예: 로그 파일을 `inputs.tail`로 읽기). 재시작 안내 메시지에도 이 주의를 출력합니다.
 
 - 기준값 `required_settings`에 명시한 값만 바꿉니다. 스크립트가 기본값을 따로 정하지 않습니다.
-- `log_statement`를 `ddl`이나 `all`로 바꿀 때만 `--accept-access-impact`가 필요합니다. `ALTER ROLE ... PASSWORD` 같은 문장이 비밀번호째 PostgreSQL 로그와 Loki에 남을 수 있습니다. 로그 양이 늘어 디스크가 찰 수도 있습니다.
+- `--accept-access-impact`는 다음 두 경우에만 필요합니다. `log_statement`를 `ddl`·`mod`·`all`로 바꿀 때(`mod`는 `ddl`을 포함합니다), 그리고 `log_min_duration_statement`를 `-1`이 아닌 값으로 바꿀 때입니다. 앞의 경우는 `ALTER ROLE ... PASSWORD` 같은 문장이, 뒤의 경우는 기준 시간을 넘긴 실행 문장 전체가 비밀번호째 PostgreSQL 로그와 Loki에 남을 수 있습니다. 로그 양이 늘어 디스크가 찰 수도 있습니다.
 - 동의가 조건부이므로 `--describe`의 `consent_flag`는 `null`(`requires_consent: false`)입니다. 조건과 위험은 `impact`에 적습니다. 계획 단계에서 해당 변경이 있으면 `require_consent()`를 호출합니다. 미리보기 결과는 `consent_required: true`, `consent_flag: "--accept-access-impact"`를 담습니다. `--apply`에 동의가 없으면 아무것도 바꾸지 않고 같은 두 필드와 함께 `reason_code: consent_required`, 종료 코드 2로 거부합니다. 콘솔은 미리보기에서 이 필드를 보고 운영자 동의를 받은 뒤 `consent_flag`를 붙여 적용합니다.
 
 ### standby에서 ALTER SYSTEM이 되는지 확인하는 방법
@@ -120,17 +138,22 @@ sudo bash fix/D-08-fix.sh --rollback --backup-id <백업-ID>
 ```bash
 python3 -m unittest discover -s tests -v        # DB 접속 없음. Python 3.6, 3.9, 3.12
 bash tests/integration/run_d08_integration.sh   # docker, postgres:16 이미지 필요
+bash tests/integration/run_d26_integration.sh
 ```
 
 이 관리 VM은 docker가 `/usr/local/bin`에 있습니다. `sudo`로 실행하면 `secure_path`에 이 경로가 없어 docker를 찾지 못합니다. 통합 테스트를 `sudo`로 실행할 때는 현재 PATH를 넘깁니다.
 
 ```bash
 sudo env "PATH=$PATH" bash tests/integration/run_d08_integration.sh
+sudo env "PATH=$PATH" bash tests/integration/run_d26_integration.sh
 ```
 
 - `tests/test_fix_describe.py`: `--describe` 계약, 권한 없는 실행 거부, 스크립트 구문, `require_consent()`의 결과 필드(`consent_required`, `consent_flag`)를 확인합니다.
-- `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다.
-- `tests/integration/`: primary와 streaming standby 컨테이너(Patroni 없음)에서 미리보기, 노드별 적용, 다른 노드 롤백 거부, 롤백을 확인합니다.
+- `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다. D-26의 설정 계획(기준값, context 분류, 값 정규화, 동의 판단)도 확인합니다.
+- `tests/test_fix_describe.py`의 `D26PlanTest`: 가짜 `pgstate`로 D-26 `fix_plan`의 bash 처리를 확인합니다. 계획 줄 해석, 조건부 동의, 재시작 안내, 기준값 없음 처리가 대상입니다.
+- `tests/integration/`: primary와 streaming standby 컨테이너(Patroni 없음)에서 실제 fix와 check를 실행합니다.
+  - `run_d08_integration.sh`: 미리보기, 노드별 적용, 다른 노드 롤백 거부, 롤백을 확인합니다.
+  - `run_d26_integration.sh`: 기준값 없음 거부, `log_statement` 동의 거부와 허용, 재시작이 필요한 설정 처리, 노드별 적용, 롤백을 확인합니다.
 
 ### 후속 작업
 

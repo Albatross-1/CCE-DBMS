@@ -22,15 +22,34 @@ HOST = {"hostname": "db-a", "machine_id": "m-a"}
 
 
 class FakePostgreSQL:
-    """postgresql.conf(또는 Patroni DCS) 값, postgresql.auto.conf, 기동 인자의 우선순위를 흉내 낸다."""
+    """postgresql.conf(또는 Patroni DCS) 값, postgresql.auto.conf, 기동 인자의 우선순위를 흉내 낸다.
 
-    CONTEXT = {"password_encryption": "user", "log_connections": "superuser-backend",
-               "logging_collector": "postmaster", "log_statement": "superuser"}
+    숫자 설정은 pg_settings처럼 setting(기본 단위 값)과 unit을 주고, SHOW 값은 PostgreSQL처럼
+    나누어떨어지는 가장 큰 단위로 표시한다(60s → 1min).
+    """
+
+    SPEC = {  # 이름: (context, vartype, unit)
+        "password_encryption": ("user", "enum", None),
+        "log_connections": ("superuser-backend", "bool", None),
+        "log_disconnections": ("superuser-backend", "bool", None),
+        "logging_collector": ("postmaster", "bool", None),
+        "log_statement": ("superuser", "enum", None),
+        "log_line_prefix": ("sighup", "string", None),
+        "data_checksums": ("internal", "bool", None),
+        "log_rotation_age": ("sighup", "integer", "min"),
+        "log_min_duration_statement": ("superuser", "integer", "ms"),
+        "log_rotation_size": ("sighup", "integer", "kB"),
+    }
+    DEFAULTS = {"password_encryption": "md5", "logging_collector": "off", "log_connections": "off",
+                "log_disconnections": "off", "log_statement": "none", "log_line_prefix": "%m [%p] ",
+                "data_checksums": "on", "log_rotation_age": "1d", "log_min_duration_statement": "-1",
+                "log_rotation_size": "10MB"}
 
     def __init__(self, role="primary", system_identifier="7000", base=None, auto=None, command_line=None):
         self.role = role
         self.system_identifier = system_identifier
-        self.base = dict(base or {"password_encryption": "md5", "logging_collector": "off"})
+        self.base = dict(self.DEFAULTS)
+        self.base.update(base or {})
         self.auto = dict(auto or {})
         self.command_line = dict(command_line or {})
         self.loaded = {}
@@ -46,11 +65,30 @@ class FakePostgreSQL:
     def node(self):
         return {"role": self.role, "system_identifier": self.system_identifier}
 
+    @staticmethod
+    def show(raw, unit):
+        if raw in (-1, 0):
+            return str(int(raw))
+        table, base = fix_pg.unit_scale(unit)
+        amount = raw * base
+        for name, size in sorted(table.items(), key=lambda item: -item[1]):
+            if size >= base and amount % size == 0:
+                return "{}{}".format(int(amount // size), name)
+        return "{}{}".format(int(raw), unit)
+
     def setting(self, name):
-        if name not in self.CONTEXT:
-            raise fix_pg.FixError("PostgreSQL 설정을 찾지 못했습니다: " + name)
-        return {"value": self.loaded.get(name), "auto": self.auto.get(name),
-                "context": self.CONTEXT[name], "pending_restart": False}
+        if name not in self.SPEC:
+            raise fix_pg.SettingMissing("PostgreSQL 설정을 찾지 못했습니다: " + name)
+        context, vartype, unit = self.SPEC[name]
+        stored = self.loaded.get(name)
+        raw, value = stored, stored
+        if stored is not None and vartype in fix_pg.NUMERIC:
+            number = fix_pg.to_base(stored, unit, vartype)
+            raw, value = str(int(number)), self.show(number, unit)
+        elif stored is not None and vartype == "bool":
+            raw = value = fix_pg.BOOL_WORDS[fix_pg.normalized(stored)]
+        return {"value": value, "auto": self.auto.get(name), "context": context, "pending_restart": False,
+                "raw": raw, "unit": unit, "vartype": vartype}
 
     def alter_system(self, name, value):
         fix_pg.setting_name(name)
@@ -61,7 +99,7 @@ class FakePostgreSQL:
             self.auto[name] = value
 
     def reload(self):
-        self.loaded = {name: self.effective(name) for name in self.CONTEXT}
+        self.loaded = {name: self.effective(name) for name in self.SPEC}
 
 
 class ManifestCase(unittest.TestCase):
@@ -214,6 +252,152 @@ class ValidateTest(ManifestCase):
         db.role = "standby"
         with self.assertRaisesRegex(fix_pg.FixError, "primary"):
             fix_pg.validate(self.root, CODE, db, HOST)
+
+
+class PlanSettingsTest(unittest.TestCase):
+    """D-26: 기준값에 명시한 설정만 계획하고, reload 가능 여부와 동의 필요를 정한다."""
+
+    def plan(self, required, db=None):
+        rows = fix_pg.plan_settings(db or FakePostgreSQL(), "D-26", "required_settings", required)
+        return {row["name"]: row for row in rows}
+
+    def test_missing_baseline_is_refused(self):
+        with self.assertRaises(fix_pg.BaselineMissing):
+            fix_pg.plan_settings(FakePostgreSQL(), "D-26", "required_settings", None)
+        self.assertIsNone(fix_pg.baseline("D-26", "required_settings", {}))
+        self.assertIsNone(fix_pg.baseline("D-26", "required_settings",
+                                          {"ALBATROSS_CCE_BASELINE": '{"D-26": {}}'}))
+        with self.assertRaises(fix_pg.FixError):
+            fix_pg.baseline("D-26", "required_settings", {"ALBATROSS_CCE_BASELINE": "{"})
+
+    def test_baseline_is_read_from_environment(self):
+        env = {"ALBATROSS_CCE_BASELINE": json.dumps({"D-26": {"required_settings": {"log_statement": "ddl"}}})}
+        self.assertEqual(fix_pg.baseline("D-26", "required_settings", env), {"log_statement": "ddl"})
+
+    def test_only_listed_settings_are_planned(self):
+        self.assertEqual(self.plan({}), {})
+        rows = self.plan({"log_connections": True})
+        self.assertEqual(set(rows), {"log_connections"})
+        self.assertEqual((rows["log_connections"]["status"], rows["log_connections"]["target"]), ("set", "on"))
+
+    def test_backend_contexts_are_reloadable(self):
+        rows = self.plan({"log_connections": "on", "log_disconnections": "on", "log_line_prefix": "%m %u "})
+        self.assertEqual({row["status"] for row in rows.values()}, {"set"})
+
+    def test_restart_and_internal_settings_are_not_changed(self):
+        rows = self.plan({"logging_collector": "on", "data_checksums": "off"})
+        self.assertEqual(rows["logging_collector"]["status"], "restart")
+        self.assertEqual(rows["data_checksums"]["status"], "restart")
+
+    def test_equal_values_use_check_normalization(self):
+        db = FakePostgreSQL(base={"log_statement": "ddl", "logging_collector": "on"})
+        rows = self.plan({"log_statement": " DDL ", "logging_collector": True}, db)
+        self.assertEqual({row["status"] for row in rows.values()}, {"ok"})
+
+    def test_missing_setting_is_reported(self):
+        row = self.plan({"pgaudit.log": "ddl"})["pgaudit.log"]
+        self.assertEqual((row["status"], row["consent"]), ("missing", False))
+
+    def test_consent_only_for_log_statement_ddl_mod_or_all(self):
+        for value, consent in (("ddl", True), ("ALL", True), ("mod", True), ("none", False)):
+            with self.subTest(value=value):
+                self.assertIs(self.plan({"log_statement": value})["log_statement"]["consent"], consent)
+        db = FakePostgreSQL(base={"log_statement": "ddl", "logging_collector": "on"})
+        self.assertFalse(self.plan({"log_statement": "ddl"}, db)["log_statement"]["consent"])
+        self.assertFalse(self.plan({"log_connections": "on"})["log_connections"]["consent"])
+
+    def test_invalid_values_are_refused(self):
+        for required in ({"log_statement": ""}, {"log_statement": None}, {"log_statement": ["ddl"]},
+                         {"log_line_prefix": "a\tb"}, {"bad name": "on"}, ["log_statement"]):
+            with self.subTest(required=required), self.assertRaises(fix_pg.FixError):
+                self.plan(required)
+
+    def test_plan_line_has_fixed_columns(self):
+        rows = self.plan({"pgaudit.log": "ddl", "log_statement": "all", "log_line_prefix": "%m %u "})
+        self.assertEqual(fix_pg.plan_line(rows["pgaudit.log"]),
+                         "pgaudit.log\t-\tddl\t-\tfalse\tmissing\tfalse\tfalse")
+        self.assertEqual(fix_pg.plan_line(rows["log_statement"]).split("\t"),
+                         ["log_statement", "none", "all", "superuser", "false", "set", "true", "false"])
+        self.assertEqual(fix_pg.plan_line(rows["log_line_prefix"]).split("\t")[2], "%m %u ")
+
+    def test_log_min_duration_statement_needs_consent_unless_disabled(self):
+        for value, consent in (("250ms", True), ("0", True), (1000, True), ("1s", True)):
+            with self.subTest(value=value):
+                self.assertIs(self.plan({"log_min_duration_statement": value})
+                              ["log_min_duration_statement"]["consent"], consent)
+        db = FakePostgreSQL(base={"log_min_duration_statement": "1s"})
+        row = self.plan({"log_min_duration_statement": "-1"}, db)["log_min_duration_statement"]
+        self.assertEqual((row["status"], row["consent"]), ("set", False))
+        self.assertEqual(self.plan({"log_min_duration_statement": "-1"})["log_min_duration_statement"]["status"], "ok")
+
+    def test_trailing_space_is_kept_for_apply_but_ignored_for_compare(self):
+        self.assertEqual(fix_pg.policy_value("log_line_prefix", "%m [%p] "), "%m [%p] ")
+        self.assertEqual(self.plan({"log_line_prefix": "%m [%p] "})["log_line_prefix"]["status"], "ok")
+        row = self.plan({"log_line_prefix": "%m [%p] %q%u@%d "})["log_line_prefix"]
+        self.assertEqual((row["status"], row["target"]), ("set", "%m [%p] %q%u@%d "))
+        for value in ("", "   ", "a\nb"):
+            with self.subTest(value=value), self.assertRaises(fix_pg.FixError):
+                fix_pg.policy_value("log_line_prefix", value)
+
+    def test_units_are_compared_by_value(self):
+        db = FakePostgreSQL(base={"log_rotation_age": "1min", "log_rotation_size": "10MB"})
+        rows = self.plan({"log_rotation_age": "60s", "log_rotation_size": "10240kB"}, db)
+        self.assertEqual({row["status"] for row in rows.values()}, {"ok"})
+        self.assertTrue(rows["log_rotation_age"]["notation"])
+        rows = self.plan({"log_rotation_age": "1min"}, db)
+        self.assertFalse(rows["log_rotation_age"]["notation"])
+        self.assertEqual(self.plan({"log_rotation_age": "2h"}, db)["log_rotation_age"]["status"], "set")
+
+    def test_boolean_aliases_are_compared_by_value(self):
+        db = FakePostgreSQL(base={"log_connections": "on"})
+        row = self.plan({"log_connections": "true"}, db)["log_connections"]
+        self.assertEqual((row["status"], row["notation"]), ("ok", True))
+
+    def test_invalid_units_are_refused(self):
+        for required in ({"log_rotation_age": "10MB"}, {"log_rotation_age": "1 fortnight"},
+                         {"log_rotation_age": "soon"}, {"log_rotation_size": "1min"}):
+            with self.subTest(required=required), self.assertRaises(fix_pg.FixError):
+                self.plan(required)
+
+
+class MultiSettingTest(ManifestCase):
+    def test_d26_settings_apply_and_restore_in_reverse(self):
+        db = FakePostgreSQL()
+        fix_pg.begin(self.root, "D-08", db, HOST)
+        for name, value in (("log_connections", "on"), ("log_statement", "ddl")):
+            fix_pg.apply_setting(self.root, "D-08", db, name, value, sleep=lambda _: None)
+        fix_pg.verify(self.root, "D-08", db)
+        fix_pg.restore(self.root, "D-08", db, sleep=lambda _: None)
+        self.assertEqual(db.auto, {})
+        self.assertEqual([item[1] for item in db.statements[-2:]], ["log_statement", "log_connections"])
+        self.assertEqual(db.setting("log_statement")["value"], "none")
+
+    def test_apply_keeps_trailing_space(self):
+        db = FakePostgreSQL()
+        fix_pg.begin(self.root, "D-08", db, HOST)
+        value = fix_pg.policy_value("log_line_prefix", "%m [%p] %u ")
+        fix_pg.apply_setting(self.root, "D-08", db, "log_line_prefix", value, sleep=lambda _: None)
+        self.assertEqual(db.statements[-1], ("ALTER SYSTEM", "log_line_prefix", "%m [%p] %u "))
+        self.assertEqual(db.auto["log_line_prefix"], "%m [%p] %u ")
+        self.assertEqual(self.manifest()["pg"]["settings"][0]["value"], "%m [%p] %u ")
+        fix_pg.verify(self.root, "D-08", db)
+
+    def test_different_unit_notation_is_verified_by_value(self):
+        db = FakePostgreSQL()
+        fix_pg.begin(self.root, "D-08", db, HOST)
+        fix_pg.apply_setting(self.root, "D-08", db, "log_rotation_age", "60s", sleep=lambda _: None)
+        self.assertEqual(db.setting("log_rotation_age")["value"], "1min")
+        fix_pg.verify(self.root, "D-08", db)
+        fix_pg.seal(self.root, "D-08", db)
+        fix_pg.restore(self.root, "D-08", db, sleep=lambda _: None)
+        self.assertEqual(db.setting("log_rotation_age")["value"], "1d")
+
+    def test_case_difference_is_not_a_verification_failure(self):
+        db = FakePostgreSQL()
+        fix_pg.begin(self.root, "D-08", db, HOST)
+        fix_pg.apply_setting(self.root, "D-08", db, "log_statement", "DDL", sleep=lambda _: None)
+        db.loaded["log_statement"] = "ddl"
+        fix_pg.verify(self.root, "D-08", db)
 
 
 class SqlTest(unittest.TestCase):
