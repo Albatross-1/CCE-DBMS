@@ -1,0 +1,6 @@
+#!/bin/sh
+# 통합 테스트 컨테이너 전용. list-units에 postgresql.service 하나만 가동 중으로 답한다.
+case $1 in
+    list-units) echo "postgresql.service loaded active running PostgreSQL" ;;
+    *) exit 0 ;;
+esac
