@@ -46,17 +46,17 @@ bash fix/D-08-fix.sh --describe           # 권한 없이 처리 방식·영향�
 
 | 항목 | 방식 | 동의 | 실행 노드 | 상태 |
 |---|---|---|---|---|
-| D-01 | 수동 안내(guide_only) | - | - | 예정 |
+| D-01 | 수동 안내(guide_only) | - | - | **구현** |
 | D-02 | 자동: 허용 목록 밖 로그인 역할을 NOLOGIN | `--accept-access-impact` | primary | **구현** |
 | D-03 | 자동: 명시한 역할에만 VALID UNTIL | `--accept-access-impact` | primary | **구현** |
-| D-04 | 수동 안내(manual_only) | - | - | 예정 |
-| D-06 | 수동 안내(manual_only) | - | - | 예정 |
+| D-04 | 수동 안내(manual_only) | - | - | **구현** |
+| D-06 | 수동 안내(manual_only) | - | - | **구현** |
 | D-08 | 자동: `password_encryption=scram-sha-256` | 없음 | 노드마다 | **구현** |
-| D-10 | 수동 안내(guide_only) | - | - | 예정 |
-| D-11 | 수동 안내(manual_only) | - | - | 예정 |
+| D-10 | 수동 안내(guide_only) | - | - | **구현** |
+| D-11 | 수동 안내(manual_only) | - | - | **구현** |
 | D-14 | 자동: 주요 파일 권한 비트 축소 | 없음 | 노드마다 | **구현** |
-| D-20 | 수동 안내(manual_only) | - | - | 예정 |
-| D-25 | 수동 안내(manual_only) | - | - | 예정 |
+| D-20 | 수동 안내(manual_only) | - | - | **구현** |
+| D-25 | 수동 안내(manual_only) | - | - | **구현** |
 | D-26 | 자동: 기준값 `required_settings` 중 reload 가능한 설정 | 조건부: `log_statement`를 `ddl`·`mod`·`all`로, `log_min_duration_statement`를 `-1`이 아닌 값으로 바꿀 때만 | 노드마다 | **구현** |
 
 - **D-10을 수동 안내로 두는 이유:** `cce_remediation_requirements.json`은 D-10에 `postgresql_setting`과 `managed_block`을 허용하지만, Patroni 환경에서는 둘 다 쓸 수 없습니다. `listen_addresses`는 Patroni가 `postgresql.listen` 값으로 기동 인자에 넣기 때문에 `ALTER SYSTEM`보다 우선합니다. `pg_hba.conf`도 Patroni가 관리하며, 이 저장소의 조치 스크립트는 이 파일을 직접 고치지 않습니다. 그래서 허용 CIDR 밖의 규칙은 `patroni.yml`이나 `patronictl edit-config`의 `pg_hba` 값을 운영자가 고치도록 안내합니다.
@@ -190,6 +190,37 @@ sudo ALBATROSS_CCE_BASELINE='{"D-26":{"required_settings":{"log_connections":"on
 - `--accept-access-impact`는 다음 두 경우에만 필요합니다. `log_statement`를 `ddl`·`mod`·`all`로 바꿀 때(`mod`는 `ddl`을 포함합니다), 그리고 `log_min_duration_statement`를 `-1`이 아닌 값으로 바꿀 때입니다. 앞의 경우는 `ALTER ROLE ... PASSWORD` 같은 문장이, 뒤의 경우는 기준 시간을 넘긴 실행 문장 전체가 비밀번호째 PostgreSQL 로그와 Loki에 남을 수 있습니다. 로그 양이 늘어 디스크가 찰 수도 있습니다.
 - 동의가 조건부이므로 `--describe`의 `consent_flag`는 `null`(`requires_consent: false`)입니다. 조건과 위험은 `impact`에 적습니다. 계획 단계에서 해당 변경이 있으면 `require_consent()`를 호출합니다. 미리보기 결과는 `consent_required: true`, `consent_flag: "--accept-access-impact"`를 담습니다. `--apply`에 동의가 없으면 아무것도 바꾸지 않고 같은 두 필드와 함께 `reason_code: consent_required`, 종료 코드 2로 거부합니다. 콘솔은 미리보기에서 이 필드를 보고 운영자 동의를 받은 뒤 `consent_flag`를 붙여 적용합니다.
 
+### 수동 안내 항목 (D-01, D-04, D-06, D-10, D-11, D-20, D-25)
+
+```bash
+bash fix/D-10-fix.sh --describe    # 조치·복구 명령, 입력값, 영향
+```
+
+- `FIX_GUIDE_ONLY=1`인 스크립트입니다. 정보는 `--describe`로만 줍니다.
+  - `--apply`, `--dry-run`, `--rollback`은 DB에 접속하지 않고 바로 종료합니다(`outcome: rejected`, `reason_code: manual_action_required`, 종료 코드 2).
+  - 권한 확인보다 먼저 끝나므로 sudo도 필요 없습니다.
+- `--describe` 결과에는 `command_template`과 `rollback_command`가 인자 배열로 들어 있습니다. 특성·OS·상황별로 다른 명령은 `platform_commands`에 나눠 넣었습니다. 자리표시자(`<이름>`)는 모두 `inputs`에 정의되어 있습니다.
+- 명령 형식은 두 가지로 고정했습니다.
+  - DB 명령: `sudo runuser -u postgres -- psql -h /var/run/postgresql [-d <database>] -c "..."`
+  - Patroni 명령: `sudo /opt/albatross-patroni/bin/patronictl -c /etc/albatross/db-ha/patroni.yml ...`
+- 비밀번호는 명령 인자에 넣지 않습니다. psql의 `\password <역할>`로 입력받습니다.
+
+| 항목 | 조치 명령 | 복구 명령 | 주의 |
+|---|---|---|---|
+| D-01 | primary에서 한 번만 `\password postgres`(standby는 읽기 전용이라 실패). trust 규칙은 `patronictl edit-config`의 `postgresql.pg_hba`에서 제거. Patroni 설정의 superuser 비밀번호도 맞춘 뒤 `patronictl reload` | 비밀번호를 새로 다시 설정. pg_hba는 `edit-config --replace <saved-config>` | `postgres`를 NOLOGIN으로 바꾸면 Patroni가 멈춥니다. 비밀번호가 Patroni 설정과 다르면 pg_rewind와 노드 복구가 실패합니다. |
+| D-04 | `ALTER ROLE <role> NOSUPERUSER` / `NOCREATEROLE` / `NOCREATEDB` / `NOREPLICATION` / `NOBYPASSRLS` | 같은 특성을 다시 부여 | `postgres`, `albatross_replicator`는 대상이 아닙니다. |
+| D-06 | `CREATE ROLE <person> LOGIN`, `\password <person>`, `GRANT <shared-role> TO <person>` | `REVOKE`, `ALTER ROLE ... PASSWORD NULL`, `DROP ROLE` | `albatross_app`은 서비스 계정이라 공용 계정으로 보지 않습니다. |
+| D-10 | `patronictl edit-config <cluster>`로 허용 CIDR 밖 규칙 수정 | `edit-config <cluster> --replace <saved-config>` | `listen_addresses`는 Patroni 기동 인자라 `ALTER SYSTEM`이 통하지 않습니다. 앱 서버나 복제 대역을 빼면 서비스와 복제가 끊깁니다. |
+| D-11 | `REVOKE SELECT ON pg_catalog.<table> FROM <role>` (DB마다) | `GRANT SELECT ...` | 앱이나 모니터링 도구가 깨질 수 있습니다. 영향을 확인한 뒤 실행하세요. |
+| D-20 | `ALTER <object-type> <object> OWNER TO <owner>` 또는 `REASSIGN OWNED BY <role> TO <owner>` | 저장한 목록의 객체마다 `ALTER ... OWNER TO <role>` | 되돌리기 어렵고 앱 마이그레이션에 영향이 있습니다. 반대 방향 REASSIGN은 다른 객체까지 옮기므로 쓰지 않습니다. |
+| D-25 | Ubuntu `apt-get install --only-upgrade postgresql-16 postgresql-client-16`, AL2023 `dnf upgrade postgresql16 postgresql16-server`. 순서는 standby부터 → `patronictl switchover` → 남은 노드 | 이전 버전으로 다운그레이드, 반대 방향 switchover | 노드를 재시작할 때(`patronictl restart <cluster> <member>`) 접속이 잠시 끊깁니다. 스크립트는 재시작하지 않습니다. AL2023에서 새 마이너 버전이 안 보이면 `dnf check-release-update`로 확인한 뒤 `dnf upgrade --releasever=latest`로 올립니다. 저장소에 이전 버전이 없으면 다운그레이드 롤백이 안 될 수 있으니, 업데이트 전에 현재 패키지 파일을 보관하세요(apt: `/var/cache/apt/archives`, dnf: `dnf download`). |
+
+`edit-config`로 pg_hba를 DCS에 넣으면 그 목록이 모든 노드의 pg_hba.conf 전체를 대체합니다. 배포가 pg_hba를 `bootstrap.pg_hba`로 처음 한 번만 만들었기 때문입니다. 그래서 다음 순서로 진행합니다.
+
+1. `show-config` 출력을 저장합니다.
+2. `pg_hba_file_rules`의 현재 규칙을 빠짐없이 옮깁니다.
+3. 고칠 줄만 바꿉니다.
+
 ### standby에서 ALTER SYSTEM이 되는지 확인하는 방법
 
 `tests/integration/run_d08_integration.sh`가 docker 컨테이너에서 자동으로 확인합니다. 실제 Patroni 클러스터에서는 운영자가 standby에서 아래를 실행해 확인할 수 있습니다.
@@ -230,6 +261,7 @@ sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
 - `tests/test_fix_files.py`: 임시 디렉터리의 실제 파일로 D-14 계획(권한 마스크, 소유자, 링크, 하드링크, data_directory 밖 경로, 로그 디렉터리)과 `mode` 백업·복구를 확인합니다.
 - `tests/test_fix_pg.py`의 `PlanLockTest`, `PlanExpiryTest`, `RoleRecordTest`: D-02·D-03 대상 계산, 보호 역할, `--role` 처리, 역할 기록과 OID·값 검증, 롤백을 확인합니다.
 - `tests/test_fix_describe.py`의 `RolePlanTest`: 가짜 `pgstate`로 D-02·D-03 `fix_plan`의 bash 처리(standby 건너뛰기, `--role` 전달, 오류 코드)를 확인합니다.
+- `tests/test_fix_describe.py`의 `GuideOnlyTest`: 수동 안내 7개가 실행 요청에 DB 접속 없이 종료 코드 2를 반환하는지, DB·patronictl 명령 형식, 명령 인자에 비밀 값이 없는지, 항목별 경고를 확인합니다. DB에 접속하지 않으므로 통합 테스트는 없습니다.
 - `tests/test_fix_describe.py`의 `D14PlanTest`: 가짜 `pgstate`로 D-14 `fix_plan`의 bash 처리를 확인합니다.
 - `tests/test_fix_describe.py`의 `D26PlanTest`: 가짜 `pgstate`로 D-26 `fix_plan`의 bash 처리를 확인합니다. 계획 줄 해석, 조건부 동의, 재시작 안내, 기준값 없음 처리가 대상입니다.
 - `tests/integration/`: primary와 streaming standby 컨테이너(Patroni 없음)에서 실제 fix와 check를 실행합니다.
@@ -241,7 +273,18 @@ sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
 
 ### 후속 작업
 
-- albatross-mgmt의 `deploy/cce-baseline.policy.example.json`에 다음 두 가지를 반영해야 합니다. 그 저장소는 이 작업에서 수정하지 않습니다.
-  - D-02 `allowed_roles`를 실제 배포 계정 이름으로 바꿉니다. 지금 예시는 `["postgres", "replicator", "rewind_user", "app"]`입니다. 실제 이름은 `postgres`, `albatross_replicator`, `albatross_app`입니다. 특히 `albatross_app`이 빠지면 앱 계정이 잠금 대상이 됩니다.
-  - D-03의 새 키 `expiry_roles`를 추가합니다(`"D-03": {"expiry_roles": [...]}`).
-- albatross-mgmt는 아직 `fix/*-fix.sh`의 결과 JSON을 읽지 않습니다. 연동할 때는 `reason_code: standby_skipped`와 `incomplete`를 조치 완료로 표시하지 않도록 합니다.
+이 저장소 밖에서 할 일입니다. albatross-mgmt는 이 작업에서 수정하지 않았습니다.
+
+1. **기준값 예시를 실제 배포 계정으로 맞추기**: albatross-mgmt의 `deploy/cce-baseline.policy.example.json`입니다. 실제 계정은 `postgres`, `albatross_replicator`, `albatross_app`입니다([실제 배포 계정](#실제-배포-계정)). 배포 템플릿에는 `rewind_user`가 없습니다.
+   - D-02 `allowed_roles`: 지금 `["postgres", "replicator", "rewind_user", "app"]`입니다. `albatross_app`이 빠지면 앱 계정이 잠금 대상이 되므로 반드시 넣습니다.
+   - D-03: 새 키 `expiry_roles`를 추가합니다(`"D-03": {"expiry_roles": [...]}`).
+   - D-04 `allowed.replication`: `replicator`를 `albatross_replicator`로 바꿉니다.
+   - D-06 `account_owners`: `replicator`, `rewind_user`, `app`을 실제 이름(`albatross_replicator`, `albatross_app`)으로 바꿉니다.
+   - D-20 `allowed_owners`: 앱 DB 객체를 `albatross_app`이 소유하는 구조이므로, 이 소유를 허용할지 정해 넣습니다.
+   - D-25 `minimum_version_num`: postgresql.org 보안 공지가 나올 때마다 갱신합니다.
+2. **조치 결과 JSON 연동**: albatross-mgmt는 아직 `fix/*-fix.sh`의 결과 JSON을 읽지 않고, 점검을 다시 실행해 판정합니다. 연동할 때는 다음을 조치 완료로 표시하지 않도록 합니다.
+   - `reason_code: standby_skipped`
+   - `outcome: incomplete`
+   - 수동 안내 항목의 `manual_action_required`
+3. **`cce_remediation_requirements.json`의 D-10 허용 방식 정리**: 지금은 `postgresql_setting`과 `managed_block`을 허용하지만, Patroni 환경에서는 둘 다 쓸 수 없습니다. 수동 항목(`manual_only`)으로 바꿀지 검토합니다.
+4. **pg_hba 관리 위치 정하기**: 지금 배포는 pg_hba를 `bootstrap.pg_hba`로 처음 한 번만 만듭니다. D-01·D-10 안내처럼 `patronictl edit-config`로 `postgresql.pg_hba`를 넣으면, 그 목록이 모든 노드의 pg_hba.conf 전체를 대체합니다. 배포 템플릿이 처음부터 DCS나 `postgresql.pg_hba`로 관리하게 바꿀지 정합니다.

@@ -132,6 +132,124 @@ class FixDescribeTest(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)["outcome"], "rejected")
 
 
+GUIDES = sorted(code for code, (_, guide_only, _) in EXPECTED.items() if guide_only)
+PSQL = ["sudo", "runuser", "-u", "postgres", "--", "psql", "-h", "/var/run/postgresql"]
+PATRONICTL = ["sudo", "/opt/albatross-patroni/bin/patronictl", "-c", "/etc/albatross/db-ha/patroni.yml"]
+
+
+class GuideOnlyTest(unittest.TestCase):
+    """수동 안내 7개: --describe만 정보를 주고 실행 요청은 DB에 접속하지 않고 종료 코드 2."""
+
+    def script(self, code):
+        return ROOT / "fix" / (code + "-fix.sh")
+
+    def describe(self, code):
+        return json.loads(run(self.script(code), "--describe").stdout)
+
+    def commands(self, report):
+        for variant in [report] + report.get("platform_commands", []):
+            for key in ("command_template", "rollback_command"):
+                yield variant.get("platform", "기본"), key, variant[key]
+
+    def test_all_guides_exist(self):
+        self.assertEqual(GUIDES, ["D-01", "D-04", "D-06", "D-10", "D-11", "D-20", "D-25"])
+        for code in GUIDES:
+            self.assertTrue(self.script(code).is_file(), code)
+
+    def test_operations_exit_2_without_touching_postgresql(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # 접속을 시도하면 남는 흔적. fix_common.sh가 PATH를 고정하므로 BASH_ENV 대신 함수로 가로챈다.
+            trace = Path(directory) / "called"
+            env = dict(os.environ, TRACE=str(trace))
+            hook = ('runuser() { echo runuser >> "$TRACE"; return 99; }; psql() { echo psql >> "$TRACE"; return 99; }; '
+                    'export -f runuser psql; exec bash "$0" "$@"')
+            for code in GUIDES:
+                for args in (("--apply",), ("--dry-run",), (), ("--apply", "--accept-access-impact"),
+                             ("--rollback", "--backup-id", "20261212T000000Z.abcdefgh")):
+                    with self.subTest(code=code, args=args):
+                        result = subprocess.run(["bash", "-c", hook, str(self.script(code))] + list(args),
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                universal_newlines=True, stdin=subprocess.DEVNULL, env=env)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        report = json.loads(result.stdout)
+                        self.assertEqual((report["outcome"], report["reason_code"]), ("rejected", "manual_action_required"))
+                        self.assertFalse(report["changed"])
+                        self.assertIn("--describe", report["message"])
+            self.assertFalse(trace.exists())
+        for code in GUIDES:
+            text = self.script(code).read_text()
+            self.assertNotIn("fix_pg.sh", text)
+            self.assertNotIn("fix_option", text)
+
+    def test_database_and_patroni_commands_use_fixed_entry_points(self):
+        for code in GUIDES:
+            for platform, key, command in self.commands(self.describe(code)):
+                with self.subTest(code=code, platform=platform, key=key):
+                    if "psql" in command:
+                        self.assertEqual(command[:len(PSQL)], PSQL)
+                        rest = command[len(PSQL):]
+                        if rest[0] == "-d":
+                            rest = rest[2:]
+                        self.assertEqual((len(rest), rest[0]), (2, "-c"))
+                    elif any("patronictl" in arg for arg in command):
+                        self.assertEqual(command[:len(PATRONICTL)], PATRONICTL)
+                    else:
+                        self.assertIn(command[1], {"apt-get", "dnf"})
+
+    def test_no_secret_values_in_commands(self):
+        for code in GUIDES:
+            for platform, key, command in self.commands(self.describe(code)):
+                text = " ".join(command)
+                with self.subTest(code=code, platform=platform, key=key):
+                    self.assertNotRegex(text, r"(?i)password\s+'")
+                    self.assertNotRegex(text, r"(?i)PGPASSWORD|--password|-W\b")
+                    if "PASSWORD" in text.upper():
+                        self.assertRegex(text, r"\\password <?\w|PASSWORD NULL")
+
+    def test_item_specific_guidance(self):
+        d01, d04, d06, d10, d11, d20, d25 = (self.describe(code) for code in GUIDES)
+        self.assertEqual(d01["command_template"][-1], "\\password postgres")
+        self.assertIn("NOLOGIN", d01["impact"])
+        self.assertIn("Patroni가", d01["impact"])
+        self.assertIn("superuser 비밀번호", d01["impact"])
+        self.assertIn("역할 변경은 복제되므로 \\password는 primary에서 한 번만 실행합니다. "
+                      "standby는 읽기 전용이라 실패합니다", d01["description"] + d01["impact"])
+        self.assertIn("edit-config", [arg for _, _, c in self.commands(d01) for arg in c])
+        self.assertEqual(d04["command_template"][-1], "ALTER ROLE <role> NOSUPERUSER")
+        self.assertEqual(d04["rollback_command"][-1], "ALTER ROLE <role> SUPERUSER")
+        fixes = {c[-1] for _, key, c in self.commands(d04) if key == "command_template"}
+        self.assertTrue({"ALTER ROLE <role> NOCREATEROLE", "ALTER ROLE <role> NOCREATEDB"} <= fixes)
+        self.assertIn("postgres와 albatross_replicator는 대상이 아닙니다", d04["description"])
+        self.assertEqual(d06["command_template"][-1], "GRANT <shared-role> TO <person>")
+        self.assertEqual(d06["rollback_command"][-1], "REVOKE <shared-role> FROM <person>")
+        self.assertIn("albatross_app은 서비스 계정", d06["description"])
+        self.assertIn("ALTER SYSTEM으로 바꿔도 적용되지 않습니다", d10["description"])
+        self.assertIn("복제가 끊깁니다", d10["impact"])
+        self.assertIn("cce_remediation_requirements.json은 D-10에 postgresql_setting과 managed_block을 허용하지만 "
+                      "Patroni 환경에서는 둘 다 쓸 수 없어 이 스크립트는 수동 안내로 둡니다", d10["impact"])
+        self.assertNotIn("수동 항목으로 두며", d10["impact"])
+        self.assertEqual(d10["rollback_command"][-2:], ["--replace", "<saved-config>"])
+        self.assertEqual(d11["command_template"][-1], "REVOKE SELECT ON pg_catalog.<table> FROM <role>")
+        self.assertEqual(d11["rollback_command"][-1], "GRANT SELECT ON pg_catalog.<table> TO <role>")
+        self.assertIn("[주의]", d11["impact"])
+        self.assertIn("REASSIGN OWNED BY <role> TO <owner>", [c[-1] for _, _, c in self.commands(d20)])
+        self.assertIn("되돌리기 어렵습니다", d20["impact"])
+        self.assertIn("마이그레이션", d20["impact"])
+        platforms = {item["platform"]: item for item in d25["platform_commands"]}
+        self.assertEqual(platforms["Ubuntu (apt)"]["command_template"][1], "apt-get")
+        self.assertEqual(platforms["Amazon Linux 2023 (dnf)"]["command_template"][1], "dnf")
+        self.assertIn("switchover", d25["command_template"])
+        self.assertIn("Amazon Linux 2023은 저장소가 릴리스 버전에 고정되어 있어, 새 마이너 버전이 안 보이면 "
+                      "dnf check-release-update로 확인한 뒤 dnf upgrade --releasever=latest로 올립니다", d25["description"])
+        latest = platforms["Amazon Linux 2023 (dnf, 최신 릴리스 저장소)"]["command_template"]
+        self.assertEqual(latest[:4], ["sudo", "dnf", "upgrade", "--releasever=latest"])
+        self.assertNotIn("--releasever=latest", platforms["Amazon Linux 2023 (dnf)"]["command_template"])
+        self.assertIn("저장소에 이전 버전이 남아 있지 않으면 다운그레이드 롤백이 안 될 수 있으니, 업데이트 전에 현재 패키지 파일을 "
+                      "보관하세요(apt: /var/cache/apt/archives, dnf: dnf download)", d25["impact"])
+        order = [d25["description"].index(word) for word in ("standby마다", "switchover", "남은 노드")]
+        self.assertEqual(order, sorted(order))
+
+
 class ConditionalConsentTest(unittest.TestCase):
     """require_consent()의 결과 JSON을 root·DB 없이 fix_common.sh만 불러와 확인한다."""
 
