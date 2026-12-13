@@ -2,8 +2,10 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -678,6 +680,56 @@ class SqlTest(unittest.TestCase):
         self.assertEqual(fix_pg.sql_literal("a'b"), "'a''b'")
         with self.assertRaises(fix_pg.FixError):
             fix_pg.sql_literal("a\x00b")
+
+
+class CommandErrorTest(unittest.TestCase):
+    BASE = "psql 실행 결과를 확인하지 못했습니다."
+
+    def message(self, stderr):
+        result = subprocess.CompletedProcess(["psql"], 1, stdout="", stderr=stderr)
+        with mock.patch.object(fix_pg.subprocess, "run", return_value=result):
+            with self.assertRaises(fix_pg.FixError) as caught:
+                fix_pg._command(["psql"], 1)
+        return str(caught.exception)
+
+    def test_stderr_is_captured_from_real_process(self):
+        with self.assertRaises(fix_pg.FixError) as caught:
+            fix_pg._command(["sh", "-c", "echo out; echo first >&2; echo '  permission   denied ' >&2; exit 3"], 5)
+        self.assertEqual(str(caught.exception), "sh 실행 결과를 확인하지 못했습니다. 오류: permission denied")
+
+    def test_last_non_empty_line_is_used_without_error_marker(self):
+        self.assertEqual(self.message("경고\n\t권한  없음 \n\n"), self.BASE + " 오류: 권한 없음")
+
+    def test_psql_syntax_error_uses_error_line(self):
+        stderr = ('ERROR:  syntax error at or near "SELEC"\n'
+                  "LINE 1: SELEC 1\n"
+                  "        ^\n")
+        self.assertEqual(self.message(stderr), self.BASE + ' 오류: ERROR: syntax error at or near "SELEC"')
+
+    def test_psql_connection_error_uses_error_line(self):
+        first = ('psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: '
+                 "No such file or directory")
+        stderr = first + "\n\tIs the server running locally and accepting connections on that socket?\n"
+        self.assertEqual(self.message(stderr), self.BASE + " 오류: " + first)
+
+    def test_each_marker_is_preferred_and_last_marked_line_wins(self):
+        for marker in ("ERROR:", "FATAL:", "PANIC:", "error:"):
+            with self.subTest(marker=marker):
+                stderr = "ERROR:  first\n{}  second\nHINT:  retry\n".format(marker)
+                self.assertEqual(self.message(stderr), self.BASE + " 오류: " + marker + " second")
+
+    def test_marked_line_is_cut_to_300_characters(self):
+        self.assertEqual(self.message("ERROR: " + "x" * 400 + "\nLINE 1: x\n"),
+                         self.BASE + " 오류: " + ("ERROR: " + "x" * 400)[:300])
+
+    def test_stderr_is_cut_to_300_characters(self):
+        self.assertEqual(self.message("가" * 300), self.BASE + " 오류: " + "가" * 300)
+        self.assertEqual(self.message("가" * 301), self.BASE + " 오류: " + "가" * 300)
+
+    def test_missing_or_blank_stderr_adds_nothing(self):
+        for stderr in (None, "", " \n\t\n"):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(self.message(stderr), self.BASE)
 
 
 class StateTest(unittest.TestCase):

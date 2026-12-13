@@ -41,6 +41,8 @@ NUMBER = re.compile(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z
 BOOL_WORDS = {"on": "on", "true": "on", "yes": "on", "1": "on", "off": "off", "false": "off", "no": "off", "0": "off"}
 RELOAD_WAIT = 0.5
 RELOAD_TRIES = 20
+STDERR_LIMIT = 300
+STDERR_MARKERS = ("ERROR:", "FATAL:", "PANIC:", "error:")
 
 
 class FixError(Exception):
@@ -160,6 +162,16 @@ def setting_name(name):
     return name
 
 
+def _stderr_tail(stderr):
+    """stderr에서 오류 표시가 있는 마지막 줄을, 없으면 비어 있지 않은 마지막 줄을 공백을 정리해 돌려준다.
+
+    psql은 오류 뒤에 LINE 1, ^, 접속 안내 같은 줄을 덧붙인다. 내용이 없으면 빈 문자열.
+    """
+    lines = [" ".join(line.split()) for line in (stderr or "").splitlines() if line.strip()]
+    marked = [line for line in lines if any(marker in line for marker in STDERR_MARKERS)]
+    return (marked or lines or [""])[-1][:STDERR_LIMIT]
+
+
 def _command(args, timeout):
     try:
         result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -167,7 +179,8 @@ def _command(args, timeout):
     except (OSError, subprocess.SubprocessError) as exc:
         raise FixError("{} 실행에 실패했습니다: {}".format(args[0], exc)) from None
     if result.returncode:
-        raise FixError("{} 실행 결과를 확인하지 못했습니다.".format(args[0]))
+        detail = _stderr_tail(result.stderr)
+        raise FixError("{} 실행 결과를 확인하지 못했습니다.".format(args[0]) + (" 오류: " + detail if detail else ""))
     return result.stdout
 
 

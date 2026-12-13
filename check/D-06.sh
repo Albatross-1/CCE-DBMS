@@ -85,18 +85,25 @@ def listed(values, limit=10):
 def missing(key):
     return f"기준값 {CODE}.{key}가 지정되지 않아 판정을 보류합니다."
 
+
+def remote_clients(addresses):
+    """루프백(127.0.0.0/8, ::1) 연결을 뺀다. Patroni heartbeat·restapi는 127.0.0.1로 접속한다."""
+    return [address for address in addresses if not ipaddress.ip_address(address).is_loopback]
+
+
 def collect_evidence():
     data = query_json("""
         SELECT json_build_object(
             'roles', COALESCE((SELECT json_agg(rolname ORDER BY rolname) FROM pg_roles
                                WHERE rolcanlogin AND rolname !~ '^pg_'), '[]'),
-            'remote_postgres', (SELECT count(*) FROM pg_stat_activity
-                                WHERE backend_type = 'client backend' AND usename = 'postgres'
-                                  AND client_addr IS NOT NULL AND pid <> pg_backend_pid()))::text
+            'postgres_clients', COALESCE((SELECT json_agg(host(client_addr)) FROM pg_stat_activity
+                                          WHERE backend_type = 'client backend' AND usename = 'postgres'
+                                            AND client_addr IS NOT NULL AND pid <> pg_backend_pid()), '[]'))::text
         """)
     roles = set(data["roles"])
-    if data["remote_postgres"]:
-        return 1, f"기본 계정 postgres로 원격 접속한 세션 {data['remote_postgres']}개가 있어 공용 계정으로 사용 중입니다."
+    remote = remote_clients(data["postgres_clients"])
+    if remote:
+        return 1, f"기본 계정 postgres로 원격 접속한 세션 {len(remote)}개가 있어 공용 계정으로 사용 중입니다."
     owners = baseline().get("account_owners")
     if owners is None:
         return 2, f"로그인 가능 역할 {len(roles)}개: {listed(roles)}. " + missing("account_owners")
