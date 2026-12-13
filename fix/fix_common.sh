@@ -15,7 +15,9 @@
 #   fix_validate_restore           명시적 롤백 전 검증
 #   fix_restore MODE               파일 외 상태 복구(MODE=automatic|explicit)
 #   fix_capture_after              봉인 직전 적용 후 상태 기록
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# 시스템 경로를 먼저 쓴다. /usr/local은 콘솔 API 컨테이너(python:3.12)처럼 python3가 거기에만 있을 때
+# --describe가 동작하도록 맨 뒤에 둔다.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 FIX_DIR=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 3
 CHECK_DIR=$FIX_DIR/../check
 

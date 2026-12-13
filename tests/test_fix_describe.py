@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -130,6 +132,139 @@ class FixDescribeTest(unittest.TestCase):
                 result = run(script, *args)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(json.loads(result.stdout)["outcome"], "rejected")
+
+
+class PythonOutsideSystemPathTest(unittest.TestCase):
+    """python3가 /usr/local/bin에만 있는 환경(albatross-mgmt 콘솔 API 컨테이너)을 흉내 낸다.
+
+    fix_common.sh가 PATH를 고정하므로 환경 변수만으로는 흉내 낼 수 없다. fix/를 임시 디렉터리에 복사하고
+    고정 PATH의 각 경로 앞에 임시 루트를 붙인다. 경로 목록과 순서는 실제 파일의 값을 그대로 쓴다.
+    """
+
+    SYSTEM = ("/usr/sbin", "/usr/bin", "/sbin", "/bin")
+    LOCAL = ("/usr/local/sbin", "/usr/local/bin")
+    # python은 시스템 경로에 없고, DB 접속 명령은 어디에도 없다.
+    HIDDEN = re.compile(r"python.*|psql|runuser|sudo")
+
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.directory = directory
+        cls.root = Path(directory.name)
+        for path in cls.SYSTEM + cls.LOCAL:
+            (cls.root / path[1:]).mkdir(parents=True)
+        for path in cls.SYSTEM:
+            for tool in Path(path).iterdir():
+                if not cls.HIDDEN.fullmatch(tool.name):
+                    (cls.root / path[1:] / tool.name).symlink_to(tool)
+        cls.add_python("/usr/local/bin")
+        (cls.root / "fix").mkdir()
+        for path in (ROOT / "fix").iterdir():
+            if path.suffix in {".sh", ".py"}:
+                (cls.root / "fix" / path.name).write_bytes(path.read_bytes())
+        common = cls.root / "fix" / "fix_common.sh"
+        text = common.read_text()
+        cls.fixed_path, = re.findall(r"^export PATH=(\S+)$", text, re.M)
+        faked = ":".join(str(cls.root) + path for path in cls.fixed_path.split(":"))
+        common.write_text(text.replace("export PATH=" + cls.fixed_path, "export PATH=" + shlex.quote(faked)))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    @classmethod
+    def add_python(cls, path):
+        """실행되면 자기 경로를 $PYTHON_TRACE에 남기는 python3를 둔다."""
+        tool = cls.root / path[1:] / "python3"
+        tool.write_text('#!/bin/sh\necho {} >> "$PYTHON_TRACE"\nexec {} "$@"\n'.format(path, shlex.quote(sys.executable)))
+        tool.chmod(0o755)
+        return tool
+
+    def run_fix(self, name, *args):
+        trace = self.root / "trace"
+        trace.write_text("")
+        env = {"PATH": ":".join(str(self.root) + path for path in self.LOCAL + self.SYSTEM),
+               "LC_ALL": "C.UTF-8", "PYTHON_TRACE": str(trace)}
+        # 콘솔과 같은 방식: 저장소 루트에서 /bin/bash fix/D-XX-fix.sh
+        result = subprocess.run(["/bin/bash", "fix/" + name] + list(args), cwd=str(self.root), env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual((result.returncode, result.stderr.decode("utf-8")), (0, ""))
+        return result.stdout.decode("utf-8"), trace.read_text().split()
+
+    def test_system_paths_come_first(self):
+        self.assertEqual(self.fixed_path.split(":"), list(self.SYSTEM + self.LOCAL))
+
+    def test_every_describe_satisfies_the_console_contract(self):
+        names = [script.name for script in scripts()]
+        self.assertEqual(names, [code + "-fix.sh" for code in sorted(EXPECTED)])
+        for name in names:
+            with self.subTest(script=name):
+                output, used = self.run_fix(name, "--describe")
+                self.assertEqual(used, ["/usr/local/bin"])
+                self.assert_console_contract(json.loads(output), name[:4])
+
+    def test_contract_version_needs_no_python(self):
+        for script in scripts():
+            with self.subTest(script=script.name):
+                self.assertEqual(self.run_fix(script.name, "--contract-version"), ("2\n", []))
+
+    def test_system_python_is_preferred(self):
+        self.addCleanup(self.add_python("/usr/bin").unlink)
+        _, used = self.run_fix("D-08-fix.sh", "--describe")
+        self.assertEqual(used, ["/usr/bin"])
+
+    def assert_console_contract(self, document, code):
+        """albatross-mgmt ansible/audit/files/cce_fix_snapshot.py의 describe()·validate_guide()와 같은 조건."""
+        self.assertEqual((document["schema_version"], document["contract_version"], document["code"]), (1, 2, code))
+        self.assertIn(document["mode"], ("auto", "manual"))
+        for key in ("title", "description", "impact"):
+            self.assertIsInstance(document[key], str)
+            self.assertTrue(document[key].strip(), key)
+        self.assertIs(type(document["requires_consent"]), bool)
+        if document["requires_consent"]:
+            self.assertIn(document["consent_flag"], (CONSENT, "--accept-shadow-group-impact"))
+        else:
+            self.assertIsNone(document["consent_flag"])
+        self.assertIsInstance(document["inputs"], list)
+        for item in document["inputs"]:
+            self.assertIs(type(item["required"]), bool)
+            self.assertIn("example", item)
+            for key in ("name", "format", "description"):
+                self.assertTrue(isinstance(item[key], str) and item[key], key)
+        guide_only = document.get("guide_only", False)
+        self.assertIs(type(guide_only), bool)
+        if guide_only:
+            self.assert_console_guide(document)
+            return
+        self.assertNotIn("platform_commands", document)
+        script = "fix/{}-fix.sh".format(code)
+        command = ["sudo", script, "--apply"]
+        if document["consent_flag"]:
+            command.append(document["consent_flag"])
+        for item in document["inputs"]:
+            if item["required"]:
+                command.extend(["--" + item["name"], "<{}>".format(item["name"])])
+        self.assertEqual(document["command_template"], command)
+        self.assertEqual(document["rollback_command"], ["sudo", script, "--rollback", "--backup-id", "<backup_id>"])
+
+    def assert_console_guide(self, document):
+        self.assertEqual((document["mode"], document["requires_consent"]), ("manual", False))
+        variants = document.get("platform_commands", [])
+        self.assertIsInstance(variants, list)
+        platforms = [variant["platform"] for variant in variants]
+        self.assertTrue(all(isinstance(name, str) and name.strip() for name in platforms))
+        self.assertEqual(len(platforms), len(set(platforms)))
+        placeholders = set()
+        for variant in [document] + variants:
+            for key in ("command_template", "rollback_command"):
+                argv = variant[key]
+                self.assertTrue(isinstance(argv, list) and argv)
+                for arg in argv:
+                    self.assertTrue(isinstance(arg, str) and arg.strip())
+                    self.assertNotRegex(arg, r"[\r\n\0]")
+                placeholders.update(re.findall(r"<([^<>]+)>", " ".join(argv)))
+        names = [item["name"] for item in document["inputs"]]
+        self.assertEqual(sorted(names), sorted(placeholders))
 
 
 GUIDES = sorted(code for code, (_, guide_only, _) in EXPECTED.items() if guide_only)
