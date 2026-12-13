@@ -17,12 +17,26 @@ EXPECTED = {
     "D-02": ("auto", False, CONSENT),
     "D-03": ("auto", False, CONSENT),
     "D-04": ("manual", True, None),
+    "D-05": ("manual", True, None),
     "D-06": ("manual", True, None),
+    "D-07": ("manual", True, None),
     "D-08": ("auto", False, None),
+    "D-09": ("manual", True, None),
     "D-10": ("manual", True, None),
     "D-11": ("manual", True, None),
+    "D-12": ("manual", True, None),
+    "D-13": ("manual", True, None),
     "D-14": ("auto", False, None),
+    "D-15": ("manual", True, None),
+    "D-16": ("manual", True, None),
+    "D-17": ("manual", True, None),
+    "D-18": ("manual", True, None),
+    "D-19": ("manual", True, None),
     "D-20": ("manual", True, None),
+    "D-21": ("manual", True, None),
+    "D-22": ("manual", True, None),
+    "D-23": ("manual", True, None),
+    "D-24": ("manual", True, None),
     "D-25": ("manual", True, None),
     # log_statement를 ddl·all로 바꿀 때만 계획 단계에서 require_consent로 동의를 요구한다.
     "D-26": ("auto", False, None),
@@ -267,7 +281,8 @@ class PythonOutsideSystemPathTest(unittest.TestCase):
         self.assertEqual(sorted(names), sorted(placeholders))
 
 
-GUIDES = sorted(code for code, (_, guide_only, _) in EXPECTED.items() if guide_only)
+GUIDES = ["D-01", "D-04", "D-06", "D-10", "D-11", "D-20", "D-25"]
+ALL_GUIDES = sorted(code for code, (_, guide_only, _) in EXPECTED.items() if guide_only)
 PSQL = ["sudo", "runuser", "-u", "postgres", "--", "psql", "-h", "/var/run/postgresql"]
 PATRONICTL = ["sudo", "/opt/albatross-patroni/bin/patronictl", "-c", "/etc/albatross/db-ha/patroni.yml"]
 
@@ -288,7 +303,8 @@ class GuideOnlyTest(unittest.TestCase):
 
     def test_all_guides_exist(self):
         self.assertEqual(GUIDES, ["D-01", "D-04", "D-06", "D-10", "D-11", "D-20", "D-25"])
-        for code in GUIDES:
+        self.assertEqual(len(ALL_GUIDES), 21)
+        for code in ALL_GUIDES:
             self.assertTrue(self.script(code).is_file(), code)
 
     def test_operations_exit_2_without_touching_postgresql(self):
@@ -298,7 +314,7 @@ class GuideOnlyTest(unittest.TestCase):
             env = dict(os.environ, TRACE=str(trace))
             hook = ('runuser() { echo runuser >> "$TRACE"; return 99; }; psql() { echo psql >> "$TRACE"; return 99; }; '
                     'export -f runuser psql; exec bash "$0" "$@"')
-            for code in GUIDES:
+            for code in ALL_GUIDES:
                 for args in (("--apply",), ("--dry-run",), (), ("--apply", "--accept-access-impact"),
                              ("--rollback", "--backup-id", "20261212T000000Z.abcdefgh")):
                     with self.subTest(code=code, args=args):
@@ -311,7 +327,7 @@ class GuideOnlyTest(unittest.TestCase):
                         self.assertFalse(report["changed"])
                         self.assertIn("--describe", report["message"])
             self.assertFalse(trace.exists())
-        for code in GUIDES:
+        for code in ALL_GUIDES:
             text = self.script(code).read_text()
             self.assertNotIn("fix_pg.sh", text)
             self.assertNotIn("fix_option", text)

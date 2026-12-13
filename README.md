@@ -31,6 +31,22 @@
 | D-25 | 주기적 보안 패치 및 벤더 권고 사항 적용 | |
 | D-26 | 데이터베이스의 접근, 변경, 삭제 등의 감사 기록이 기관의 감사 기록 정책에 적합하도록 설정 | |
 
+## 점검 스크립트 (check/)
+
+`check/`에는 D-01~D-26 항목별 PostgreSQL 점검 스크립트가 있습니다. 기준값이나 외부 증적이 필요한 경우 결과를 `unknown`으로 반환하며, PostgreSQL 범위 밖인 Oracle·SQL Server·Windows 전용 항목은 `not_applicable`로 표시합니다. D-05, D-09, D-17은 외부 인증 정책이나 운영 증적을 확인해야 하므로 수동 점검입니다.
+
+D-21은 허용할 위임 역할을, D-22는 기관에서 승인한 자원 제한값을 `ALBATROSS_CCE_BASELINE`에 지정합니다.
+
+```json
+{
+  "D-21": {"allowed_grant_roles": ["dba"]},
+  "D-22": {"required_settings": {
+    "statement_timeout": "30s",
+    "idle_in_transaction_session_timeout": "60s"
+  }}
+}
+```
+
 ## 조치 스크립트 (fix/)
 
 `check/`의 PostgreSQL 점검 항목에 대응하는 조치 스크립트입니다. 계약(옵션, 출력 JSON, 종료 코드, 백업 ID)은 CCE-UNIX `fix/`의 `contract_version 2`와 같습니다.

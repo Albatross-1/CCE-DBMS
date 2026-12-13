@@ -53,7 +53,7 @@ def report():
     except (OSError, subprocess.SubprocessError):
         status, evidence = "unknown", "실행 상태나 파일을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
-                      "status": "pass" if status == "pass" else "fail",
+                      "status": status,
                       "evidence": evidence[:1024]}, ensure_ascii=False))
     return {"pass": 0, "fail": 1, "unknown": 2}[status]
 

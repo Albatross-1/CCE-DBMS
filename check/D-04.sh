@@ -126,7 +126,7 @@ def report():
     except (OSError, subprocess.SubprocessError):
         evidence = "PostgreSQL 실행 상태나 설정을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
-                      "status": "pass" if verdict == 0 else "fail",
+                      "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
                       "evidence": evidence[:1024]}, ensure_ascii=False))
     return verdict
 

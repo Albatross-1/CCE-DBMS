@@ -9,6 +9,7 @@ import sys
 CODE = "D-14"
 
 import re
+import os
 
 UNIT = re.compile(r"(?:postgresql(?:-[0-9]+|@[\w.-]*)?|patroni(?:@[\w.-]*)?)\.service")
 
@@ -73,11 +74,19 @@ def check():
             unresolved = True
             continue
         try:
-            info = path.stat()
+            info = path.lstat()
         except OSError:
             unresolved = True
             continue
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            unresolved = True
+            continue
+        try:
+            xattrs = os.listxattr(path, follow_symlinks=False)
+        except OSError:
+            unresolved = True
+            continue
+        if any(name != "security.selinux" for name in xattrs):
             unresolved = True
             continue
         mode = stat.S_IMODE(info.st_mode)
@@ -103,7 +112,7 @@ def report():
     except (OSError, subprocess.SubprocessError):
         status, evidence = "unknown", "실행 상태나 파일을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
-                      "status": "pass" if status == "pass" else "fail",
+                      "status": status,
                       "evidence": evidence[:1024]}, ensure_ascii=False))
     return {"pass": 0, "fail": 1, "unknown": 2}[status]
 

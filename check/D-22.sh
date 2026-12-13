@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# D-22 데이터베이스 자원 제한 정책 설정
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+exec /usr/bin/python3 -I -B - <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+
+CODE = "D-22"
+UNIT = re.compile(r"(?:postgresql(?:-[0-9]+|@[\w.-]*)?|patroni(?:@[\w.-]*)?)\.service")
+SETTING = re.compile(r"[a-z_][a-z0-9_.]{0,62}")
+
+def command(*args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True, timeout=8, check=False)
+    if result.returncode:
+        raise ValueError(f"{args[0]} 조회에 실패했습니다.")
+    return result.stdout.strip()
+
+def query(sql):
+    units = command("systemctl", "list-units", "--state=active", "--plain", "--no-legend",
+                    "postgresql*.service", "patroni*.service")
+    active = {line.split()[0] for line in units.splitlines() if line.split()}
+    clusters = {unit for unit in active if unit != "postgresql.service" and UNIT.fullmatch(unit)}
+    if len(clusters) > 1 or not (clusters or "postgresql.service" in active):
+        raise ValueError("가동 PostgreSQL 클러스터를 하나로 특정하지 못했습니다.")
+    output = command("runuser", "-u", "postgres", "--", "env", "-i", "PATH=/usr/bin:/bin",
+                     "PGCONNECT_TIMEOUT=2", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=4000 -c search_path=pg_catalog",
+                     "psql", "-XwqAt", "-h", "/var/run/postgresql", "-p", "5432",
+                     "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql)
+    return json.loads(output)
+
+def report():
+    try:
+        data = json.loads(os.environ.get("ALBATROSS_CCE_BASELINE") or "{}")
+        policy = data.get(CODE, {}) if isinstance(data, dict) else {}
+        required = policy.get("required_settings")
+        if not isinstance(required, dict) or not required:
+            print(json.dumps({"schema_version": 1, "code": CODE, "status": "unknown",
+                              "reason_code": "baseline_required",
+                              "evidence": "PostgreSQL 자원 제한은 기관 기준값에 따라 달라 D-22.required_settings가 필요합니다."}, ensure_ascii=False))
+            return 2
+        if not all(isinstance(k, str) and SETTING.fullmatch(k) and isinstance(v, (str, int, bool))
+                   for k, v in required.items()):
+            raise ValueError("D-22.required_settings는 유효한 설정 이름과 값의 객체여야 합니다.")
+        pairs = []
+        for key in sorted(required):
+            literal = "'" + key.replace("'", "''") + "'"
+            pairs.extend([literal, f"current_setting({literal}, true)"])
+        values = query("SELECT json_build_object(" + ",".join(pairs) + ")::text")
+        def normalize(value):
+            if isinstance(value, bool):
+                return "on" if value else "off"
+            return str(value).strip().lower()
+        different = [key for key, value in required.items()
+                     if values.get(key) is None or normalize(values[key]) != normalize(value)]
+        if different:
+            status, rc = "fail", 1
+            evidence = f"승인된 자원 제한 설정과 다른 항목 {len(different)}개: {', '.join(different[:10])}"
+        else:
+            status, rc = "pass", 0
+            evidence = f"승인된 자원 제한 설정 {len(required)}개가 모두 적용되어 있습니다."
+        reason = None
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        status, reason, rc, evidence = "unknown", "manual_review_required", 2, str(exc)[:1024]
+    print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
+                      "reason_code": reason, "evidence": evidence}, ensure_ascii=False))
+    return rc
+
+sys.exit(report())
+PY
