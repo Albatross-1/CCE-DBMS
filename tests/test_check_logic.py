@@ -56,7 +56,8 @@ class DatabaseCheckLogicTests(unittest.TestCase):
                  (["intruder"], 1, "fail")]
         for roles, expected_rc, expected_status in cases:
             with self.subTest(roles=roles):
-                rc, report = execute_check("D-02", policy, roles)
+                rows = [{"name": name, "protected": False} for name in roles]
+                rc, report = execute_check("D-02", policy, rows)
                 self.assertEqual((rc, report["status"]), (expected_rc, expected_status))
 
     def test_d02_requires_baseline_before_claiming_compliance(self):

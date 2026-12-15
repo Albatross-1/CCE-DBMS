@@ -95,30 +95,95 @@ def network(address, netmask):
     return ipaddress.ip_network(address, strict=False)
 
 
-def collect_evidence():
+LOCAL = {"localhost", "127.0.0.1", "::1"}
+
+
+def network(address, netmask):
+    if netmask:
+        prefix = bin(int(ipaddress.ip_address(netmask))).count("1")
+        return ipaddress.ip_network(f"{address}/{prefix}", strict=False)
+    return ipaddress.ip_network(address, strict=False)
+
+
+def within(subnet, allowed):
+    """subnet이 허용 CIDR 중 하나에 들어가는지. Python 3.6에는 subnet_of가 없어 범위로 비교한다."""
+    return any(subnet.version == item.version and item.network_address <= subnet.network_address
+               and subnet.broadcast_address <= item.broadcast_address for item in allowed)
+
+
+def rule_row(rule, allowed):
+    """pg_hba 규칙 요약 한 줄. 판정과 같은 규칙으로 ok를 매긴다(기준값이 없으면 trust만 판단)."""
+    address = rule["address"] or "-"
+    try:
+        subnet = None if address == "samehost" else network(address, rule["netmask"])
+    except (TypeError, ValueError):
+        subnet = False
+    shown = address if not subnet else str(subnet)
+    current = " ".join([rule["type"], ",".join(rule["database"] or []), ",".join(rule["user"] or []),
+                        shown, rule["method"]])
+    if rule["method"] == "trust":
+        return observation(f"pg_hba 줄 {rule['line']}", current, "trust 아님", False,
+                           "trust: 비밀번호 없이 접속 허용(Patroni pg_hba 설정에서 수정)")
+    if subnet is None or (subnet and subnet.is_loopback):
+        return observation(f"pg_hba 줄 {rule['line']}", current, "로컬 또는 허용 CIDR 안", True, "로컬 접속")
+    if allowed is None:
+        return observation(f"pg_hba 줄 {rule['line']}", current, None, None, "원격 허용 규칙(유형 DB 사용자 주소 인증)")
+    inside = bool(subnet) and within(subnet, allowed)
+    special = {"all": "모든 주소(all)라 허용 CIDR로 제한되지 않음",
+               "samenet": "서버와 같은 서브넷(samenet), CIDR로 비교할 수 없음"}
+    return observation(f"pg_hba 줄 {rule['line']}", current, "허용 CIDR 안", inside,
+                       "원격 허용 규칙" if subnet else special.get(address, "주소를 CIDR로 해석하지 못함"))
+
+
+def inspect():
     data = query_json("""
         SELECT json_build_object(
             'listen', current_setting('listen_addresses'),
             'rules', COALESCE((SELECT json_agg(json_build_object('line', line_number, 'address', address,
-                                   'netmask', netmask, 'method', auth_method) ORDER BY line_number)
+                                   'netmask', netmask, 'method', auth_method, 'type', type,
+                                   'database', database, 'user', user_name) ORDER BY line_number)
                                FROM pg_hba_file_rules
                                WHERE error IS NULL AND type LIKE 'host%' AND auth_method <> 'reject'), '[]'))::text
         """)
     listen = {item.strip() for item in data["listen"].split(",") if item.strip()}
+    configured = baseline().get("allowed_cidrs")
+    try:
+        allowed = None if configured is None else [ipaddress.ip_network(item, strict=False) for item in configured]
+    except (TypeError, ValueError):
+        allowed = None
+        invalid = True
+    else:
+        invalid = False
+    listen_row = observation("listen_addresses", data["listen"] or "(비어 있음)", "로컬 전용이면 원격 접속 차단",
+                             True if listen <= LOCAL else None, "Patroni가 postgresql.listen 값으로 지정")
+    rule_rows = [rule_row(rule, allowed) for rule in data["rules"]]
+    rows = [listen_row] + rule_rows
     if not listen:
-        return 0, "listen_addresses가 비어 있어 TCP 접속을 받지 않습니다."
+        listen_row["decisive"] = True
+        return (0, "listen_addresses가 비어 있어 TCP 접속을 받지 않습니다.", rows,
+                "listen_addresses 설정이 비어 있어 TCP 원격 접속을 받지 않으므로 양호입니다.")
     if listen <= LOCAL:
-        return 0, f"listen_addresses={data['listen']}로 로컬 루프백에서만 접속을 받습니다."
+        listen_row["decisive"] = True
+        return (0, f"listen_addresses={data['listen']}로 로컬 루프백에서만 접속을 받습니다.", rows,
+                f"listen_addresses 설정값({data['listen']})이 로컬 루프백만 가리켜 로컬에서만 접속을 받으므로 양호입니다.")
     trust = [rule["line"] for rule in data["rules"] if rule["method"] == "trust"]
     if trust:
-        return 1, f"pg_hba.conf에 원격 trust 규칙이 있습니다(줄 {', '.join(map(str, trust[:10]))})."
-    configured = baseline().get("allowed_cidrs")
+        for rule, row in zip(data["rules"], rule_rows):
+            row["decisive"] = rule["method"] == "trust"
+        return (1, f"pg_hba.conf에 원격 trust 규칙이 있습니다(줄 {', '.join(map(str, trust[:10]))}).", rows,
+                f"{josa(lead(rows), '이/가')} 비밀번호 없이 접속을 허용하는 trust 규칙이라 취약입니다.")
     if configured is None:
-        return 2, (f"listen_addresses={data['listen']}, 원격 허용 규칙 {len(data['rules'])}건. " + missing("allowed_cidrs"))
-    try:
-        allowed = [ipaddress.ip_network(item, strict=False) for item in configured]
-    except (TypeError, ValueError):
-        raise ValueError(f"기준값 {CODE}.allowed_cidrs는 CIDR 문자열 목록이어야 합니다.") from None
+        for row in rule_rows:
+            row["decisive"] = row["ok"] is None
+        remote = [row for row in rule_rows if row["decisive"]]
+        subject = f"원격 허용 규칙 {lead(remote)}의 주소가" if remote else "원격 허용 규칙이 없는 현재 상태가"
+        rows.insert(0, baseline_row("allowed_cidrs", "원격 접속을 허용할 CIDR 목록"))
+        return (2, (f"listen_addresses={data['listen']}, 원격 허용 규칙 {len(data['rules'])}건. " + missing("allowed_cidrs")),
+                rows,
+                f"{josa(f'기준값 {CODE}.allowed_cidrs', '이/가')} 없어 {subject} 기관이 허용한 대역인지 사람이 확인해야 하며, "
+                f"{CODE}.allowed_cidrs 값을 지정하면 자동 판정됩니다.")
+    if invalid:
+        raise ValueError(f"기준값 {CODE}.allowed_cidrs는 CIDR 문자열 목록이어야 합니다.")
     outside = []
     for rule in data["rules"]:
         address = rule["address"]
@@ -131,12 +196,21 @@ def collect_evidence():
             continue
         if subnet.is_loopback:
             continue
-        if not any(subnet.version == item.version and subnet.subnet_of(item) for item in allowed):
+        if not within(subnet, allowed):
             outside.append(f"줄 {rule['line']}({subnet})")
     if outside:
-        return 1, f"허용 CIDR({listed(configured)}) 밖의 접속 허용 규칙 {len(outside)}건: {listed(outside)}"
-    return 0, (f"listen_addresses={data['listen']}, 원격 허용 규칙 {len(data['rules'])}건이 "
-               f"모두 허용 CIDR({listed(configured)}) 안에 있습니다.")
+        for row in rule_rows:
+            row["decisive"] = row["ok"] is False
+        return (1, f"허용 CIDR({listed(configured)}) 밖의 접속 허용 규칙 {len(outside)}건: {listed(outside)}", rows,
+                f"{josa(lead(rows), '이/가')} 허용 CIDR({listed(configured, 3)}) 밖의 주소에서 접속을 허용해 취약입니다.")
+    for row in rule_rows:
+        row["decisive"] = True
+    evidence = (f"listen_addresses={data['listen']}, 원격 허용 규칙 {len(data['rules'])}건이 "
+                f"모두 허용 CIDR({listed(configured)}) 안에 있습니다.")
+    if not rule_rows:
+        listen_row["decisive"] = True
+        return 0, evidence, rows, "listen_addresses 설정은 원격 접속을 받지만 접속을 허용하는 pg_hba 규칙이 없어 양호입니다."
+    return 0, evidence, rows, f"{josa(lead(rows), '이/가')} 모두 허용 CIDR({listed(configured, 3)}) 안에 있어 양호입니다."
 
 
 def command(*args):
@@ -146,17 +220,99 @@ def command(*args):
     return result.stdout
 
 
+# >>> observations 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+OBSERVATION_LIMIT = 30
+OBSERVATION_TEXT = 200
+REASON_TEXT = 600  # albatross-mgmt가 verdict_reason을 600자에서 자른다.
+LEAD_TEXT = 200  # 이유에 넣는 대상 이름 목록의 길이. 첫 이름 하나는 길어도 넣는다.
+
+
+def clip(value, limit=OBSERVATION_TEXT):
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def observation(target, current, expected=None, ok=None, note="", decisive=False):
+    """표 한 줄. 비밀번호·해시·접속 문자열·인증서·키 내용은 넣지 않는다."""
+    return {"target": clip(target), "current": clip(current),
+            "expected": None if expected is None else clip(expected),
+            "ok": ok, "note": clip(note), "decisive": bool(decisive)}
+
+
+def baseline_row(key, wanted):
+    return observation(f"기준값 {CODE}.{key}", "미지정", wanted, None,
+                       "지정하면 자동 판정됩니다.", True)
+
+
+def ordered(rows):
+    """판정을 정한 행, 기준 미충족 행, 나머지 순서. 같은 묶음 안에서는 수집 순서를 지킨다."""
+    return sorted(rows, key=lambda row: (not row["decisive"], row["ok"] is not False))
+
+
+def bounded(rows):
+    rows = ordered(rows)
+    if len(rows) <= OBSERVATION_LIMIT:
+        return rows
+    hidden = len(rows) - (OBSERVATION_LIMIT - 1)
+    return rows[:OBSERVATION_LIMIT - 1] + [observation(
+        "(생략)", f"{hidden}개 더 있음", note=f"최대 {OBSERVATION_LIMIT}개까지 표시합니다.")]
+
+
+def lead(rows, limit=3):
+    """판정을 정한 대상 이름 앞부분. bounded()가 남기는 행 안에 항상 들어 있다.
+    이유가 REASON_TEXT를 넘지 않도록 이름 목록은 LEAD_TEXT 안에서 최대 limit개만 넣는다."""
+    names = [row["target"] for row in ordered(rows) if row["decisive"]]
+    shown = names[:1]
+    for name in names[1:limit]:
+        if len(", ".join(shown + [name])) > LEAD_TEXT:
+            break
+        shown.append(name)
+    text = ", ".join(shown)
+    return text + (f" 외 {len(names) - len(shown)}개" if len(names) > len(shown) else "")
+
+
+PARTICLES = {"이/가": "(이)가", "을/를": "을(를)", "은/는": "은(는)", "과/와": "과(와)"}
+
+
+def josa(word, pair):
+    """word에 조사를 붙인다. pair는 '받침 있음/없음' 순서("이/가" 등). 한글은 받침으로, 숫자는 읽는 소리로
+    고른다. 영문 등으로 끝나 읽는 소리를 알 수 없으면 "(이)가"처럼 둘 다 적는다. 끝의 괄호 설명은 건너뛴다."""
+    text = str(word)
+    base = re.sub(r"\s*\([^()]*\)$", "", text).rstrip() or text
+    last = base[-1:]
+    if "가" <= last <= "힣":
+        final = (ord(last) - 0xAC00) % 28 != 0
+    elif last.isdigit():
+        final = last in "013678"
+    else:
+        return text + PARTICLES[pair]
+    return text + pair.split("/")[0 if final else 1]
+
+
+def unresolved_reason(evidence):
+    return (f"자동 판정에 필요한 정보를 얻지 못해(원인: {evidence.rstrip('.')}) 사람이 PostgreSQL 가동 상태, "
+            "접속 권한, 기준값 형식을 확인한 뒤 다시 점검해야 합니다.")
+# <<< observations 공통
+
+
+def collect_evidence():
+    """판정과 evidence만 돌려준다(기존 호출 호환)."""
+    return inspect()[:2]
+
+
 def report():
-    verdict = 2
+    verdict, rows, reason = 2, [], None
     try:
-        verdict, evidence = collect_evidence()
+        verdict, evidence, rows, reason = inspect()
     except ValueError as exc:
         evidence = str(exc)
     except (OSError, subprocess.SubprocessError):
         evidence = "PostgreSQL 실행 상태나 설정을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
-                      "evidence": evidence[:1024]}, ensure_ascii=False))
+                      "evidence": evidence[:1024],
+                      "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
+                      "observations": bounded(rows)}, ensure_ascii=False))
     return verdict
 
 

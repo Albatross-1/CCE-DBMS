@@ -47,6 +47,30 @@ D-21은 허용할 위임 역할을, D-22는 기관에서 승인한 자원 제한
 }
 ```
 
+### 결과 JSON의 observations와 verdict_reason
+
+D-01, D-02, D-03, D-04, D-06, D-08, D-10, D-11, D-14, D-20, D-25, D-26 check는 결과에 두 필드를 더 넣습니다. `schema_version`은 1 그대로이고 `status`, `evidence`, 종료 코드는 바뀌지 않습니다.
+
+```json
+{"schema_version": 1, "code": "D-26", "status": "fail", "evidence": "...",
+ "verdict_reason": "log_statement가 기관 감사 기록 정책(required_settings)과 달라 취약입니다.",
+ "observations": [
+   {"target": "log_statement", "current": "none", "expected": "ddl", "ok": false,
+    "note": "SQL 문 기록 범위, 기관 정책(required_settings), 노드별 설정", "decisive": true}]}
+```
+
+- `verdict_reason`: 판정 이유 한 문장이며 600자를 넘지 않습니다(mgmt가 600자에서 자릅니다). 대상 이름은 최대 3개, 200자 안에서만 적고 나머지는 "외 N개"로 줄입니다. 이름 뒤 조사는 받침에 맞춰 고르고, 영문으로 끝나 읽는 소리를 알 수 없으면 `(이)가`처럼 적습니다. 양호는 왜 양호인지, 취약은 어떤 설정 때문인지 적습니다. `unknown`은 사람이 무엇을 확인해야 하는지와 어느 기준값을 넣으면 자동 판정되는지 적습니다. 이유에 나오는 대상은 모두 `decisive: true`인 행에 있습니다.
+- `observations`: 판정과 관계없이 판정에 쓴 현재 상태를 대상별로 담습니다. 최대 30개이며 문자열은 200자까지입니다. 넘치면 29개 뒤에 `{"target": "(생략)", "current": "N개 더 있음", ...}`을 붙입니다. 순서는 `decisive` 행, `ok: false` 행, 나머지입니다.
+  - `current`, `expected`는 문자열입니다. `expected`는 기준이 없으면 `null`입니다.
+  - `ok`는 기준을 충족하면 `true`, 어기면 `false`, 판단할 수 없으면 `null`입니다. 기준값이 없으면 `null`입니다.
+  - `decisive`는 판정을 정한 행이면 `true`입니다. 취약이면 기준을 어긴 행, 양호면 기준을 만족시킨 핵심 행, `unknown`이면 사람이 판단해야 할 사실(빠진 기준값 행 포함)입니다.
+  - 수집 오류로 `unknown`이면 `observations`는 `[]`입니다.
+- 비밀번호·해시·접속 문자열·인증서·키 내용은 넣지 않습니다. 대신 넣는 정보는 다음과 같습니다.
+  - 비밀번호: 저장 여부(D-01)와 개수(D-08)
+  - D-06 원격 세션: 개수만 넣고 주소는 넣지 않습니다.
+  - D-26: 이름에 `conninfo`, `password`, `key`, `command` 등이 들어간 설정은 값 대신 `(값 숨김)`을 넣습니다. `evidence`에도 같은 규칙을 적용하며, 판정(`status`)은 바뀌지 않습니다.
+- albatross-mgmt는 verdict_reason과 observations를 DBMS 항목 상세의 '현재 상태' 표로 보여 줍니다. `evidence_items`는 mgmt가 evidence 뒤에 덧붙이는 필드라서 이 이름은 쓰지 않습니다.
+
 ## 조치 스크립트 (fix/)
 
 `check/`의 PostgreSQL 점검 항목에 대응하는 조치 스크립트입니다. 계약(옵션, 출력 JSON, 종료 코드, 백업 ID)은 CCE-UNIX `fix/`의 `contract_version 2`와 같습니다.
@@ -272,6 +296,10 @@ sudo env "PATH=$PATH" bash tests/integration/run_d02_integration.sh
 sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
 ```
 
+- `tests/test_check_observations.py`: 12개 check에서 다음을 확인합니다. 가짜 응답을 쓰고 D-14만 임시 파일을 씁니다.
+  - `observations`의 형식, 30개·200자 제한, 생략 표시, 정렬 순서
+  - `verdict_reason`과 `decisive`의 일치, `unknown`일 때 기준값 안내
+  - 비밀값 미포함, 공통 보조 코드가 12개 파일에서 같은지
 - `tests/test_fix_describe.py`: `--describe` 계약, 권한 없는 실행 거부, 스크립트 구문, `require_consent()`의 결과 필드(`consent_required`, `consent_flag`)를 확인합니다.
 - `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다. D-26의 설정 계획(기준값, context 분류, 값 정규화, 동의 판단)도 확인합니다.
 - `tests/test_fix_files.py`: 임시 디렉터리의 실제 파일로 D-14 계획(권한 마스크, 소유자, 링크, 하드링크, data_directory 밖 경로, 로그 디렉터리)과 `mode` 백업·복구를 확인합니다.
@@ -304,3 +332,4 @@ sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
    - 수동 안내 항목의 `manual_action_required`
 3. **`cce_remediation_requirements.json`의 D-10 허용 방식 정리**: 지금은 `postgresql_setting`과 `managed_block`을 허용하지만, Patroni 환경에서는 둘 다 쓸 수 없습니다. 수동 항목(`manual_only`)으로 바꿀지 검토합니다.
 4. **pg_hba 관리 위치 정하기**: 지금 배포는 pg_hba를 `bootstrap.pg_hba`로 처음 한 번만 만듭니다. D-01·D-10 안내처럼 `patronictl edit-config`로 `postgresql.pg_hba`를 넣으면, 그 목록이 모든 노드의 pg_hba.conf 전체를 대체합니다. 배포 템플릿이 처음부터 DCS나 `postgresql.pg_hba`로 관리하게 바꿀지 정합니다.
+5. **콘솔 표시용 고정 커밋 갱신**: albatross-mgmt가 이 두 필드를 표시하려면, 이 변경을 커밋한 뒤 mgmt가 고정한 CCE-DBMS 커밋을 올려야 합니다.

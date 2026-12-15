@@ -85,12 +85,13 @@ def listed(values, limit=10):
 def missing(key):
     return f"기준값 {CODE}.{key}가 지정되지 않아 판정을 보류합니다."
 
-def collect_evidence():
+def inspect():
     data = query_json("""
         SELECT json_build_object(
             'roles', COALESCE((SELECT json_agg(json_build_object('name', rolname, 'days',
                 CASE WHEN rolvaliduntil IS NULL OR NOT isfinite(rolvaliduntil) THEN NULL
-                     ELSE ceil(extract(epoch FROM rolvaliduntil - CURRENT_TIMESTAMP) / 86400) END))
+                     ELSE ceil(extract(epoch FROM rolvaliduntil - CURRENT_TIMESTAMP) / 86400) END,
+                'protected', rolname = 'postgres' OR rolsuper OR rolreplication))
                 FROM pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL), '[]'),
             'preload', current_setting('shared_preload_libraries'),
             'password_rules', (SELECT count(*) FROM pg_hba_file_rules
@@ -101,18 +102,46 @@ def collect_evidence():
     max_days, complexity = section.get("max_password_days"), section.get("complexity")
     unlimited = {role["name"] for role in data["roles"] if role["days"] is None}
     summary = f"비밀번호 있는 로그인 역할 {len(data['roles'])}개, 만료일 미설정 {len(unlimited)}개"
+    libraries = {item.strip() for item in data["preload"].split(",") if item.strip()}
+    preload = observation("shared_preload_libraries", data["preload"] or "(비어 있음)", None, None,
+                          "passwordcheck 복잡도 모듈, 바꾸려면 재시작 필요")
+    rules = observation("비밀번호 방식 원격 규칙(pg_hba)", f"{data['password_rules']}건", None, None,
+                        "md5·scram-sha-256·password, 외부 인증 기준에서는 0건이어야 함")
+
+    def expiry(role):
+        days = role["days"]
+        current = "만료일 미설정" if days is None else f"{days}일 후 만료" if days > 0 else f"만료됨({-days}일 전)"
+        note = "보호 역할(자동 조치 제외)" if role["protected"] else ""
+        return observation(role["name"], current, None, None, note)
+
+    role_rows = [expiry(role) for role in data["roles"]]
     if max_days is None or complexity is None:
-        return 2, summary + ". " + missing("max_password_days/complexity")
+        rows = [baseline_row("max_password_days/complexity",
+                             "최대 사용 일수(양의 정수), passwordcheck 또는 external"), preload, rules] + role_rows
+        for row in rows:
+            row["decisive"] = True
+        checked = f"역할 {lead(role_rows)}의 만료일과 " if role_rows else ""
+        return (2, summary + ". " + missing("max_password_days/complexity"), rows,
+                f"{josa(f'기준값 {CODE}.max_password_days/complexity', '이/가')} 없어 {checked}shared_preload_libraries의 복잡도 모듈이 "
+                f"기관 정책에 맞는지 사람이 확인해야 하며, {CODE}.max_password_days 값과 {CODE}.complexity 값을 "
+                "지정하면 자동 판정됩니다.")
     if not isinstance(max_days, int) or max_days <= 0 or complexity not in ("passwordcheck", "external"):
         raise ValueError(f"기준값 {CODE}의 max_password_days(양의 정수)와 complexity(passwordcheck|external)를 확인하세요.")
     too_long = {role["name"] for role in data["roles"] if role["days"] is not None and role["days"] > max_days}
-    libraries = {item.strip() for item in data["preload"].split(",") if item.strip()}
+    for role, row in zip(data["roles"], role_rows):
+        row.update(expected=f"{max_days}일 이내 만료",
+                   ok=role["days"] is not None and role["days"] <= max_days)
     if complexity == "passwordcheck":
         enforced = "passwordcheck" in libraries
         rule = "passwordcheck 모듈 " + ("적용" if enforced else "미적용")
+        policy = preload
+        preload.update(expected="passwordcheck 포함", ok=enforced)
     else:
         enforced = data["password_rules"] == 0
         rule = f"외부 인증 기준, 비밀번호 방식 원격 규칙 {data['password_rules']}건"
+        policy = rules
+        rules.update(expected="0건", ok=enforced)
+    rows = [preload, rules] + role_rows
     problems = []
     if unlimited:
         problems.append(f"만료일 미설정: {listed(unlimited)}")
@@ -121,8 +150,16 @@ def collect_evidence():
     if not enforced:
         problems.append(f"복잡도 정책 미적용({rule})")
     if problems:
-        return 1, summary + ". " + "; ".join(problems)
-    return 0, f"{summary}. 모든 비밀번호가 {max_days}일 이내 만료, {rule}"
+        for row in rows:
+            row["decisive"] = row["ok"] is False
+        return (1, summary + ". " + "; ".join(problems), rows,
+                f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료) 또는 복잡도 기준을 어겨 취약입니다.")
+    for row in [policy] + role_rows:
+        row["decisive"] = True
+    if not role_rows:
+        rows.append(observation("비밀번호 있는 로그인 역할", "0개", f"{max_days}일 이내 만료", True, "", True))
+    return (0, f"{summary}. 모든 비밀번호가 {max_days}일 이내 만료, {rule}", rows,
+            f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료)과 복잡도 기준을 만족해 양호입니다.")
 
 
 def command(*args):
@@ -132,17 +169,99 @@ def command(*args):
     return result.stdout
 
 
+# >>> observations 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+OBSERVATION_LIMIT = 30
+OBSERVATION_TEXT = 200
+REASON_TEXT = 600  # albatross-mgmt가 verdict_reason을 600자에서 자른다.
+LEAD_TEXT = 200  # 이유에 넣는 대상 이름 목록의 길이. 첫 이름 하나는 길어도 넣는다.
+
+
+def clip(value, limit=OBSERVATION_TEXT):
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def observation(target, current, expected=None, ok=None, note="", decisive=False):
+    """표 한 줄. 비밀번호·해시·접속 문자열·인증서·키 내용은 넣지 않는다."""
+    return {"target": clip(target), "current": clip(current),
+            "expected": None if expected is None else clip(expected),
+            "ok": ok, "note": clip(note), "decisive": bool(decisive)}
+
+
+def baseline_row(key, wanted):
+    return observation(f"기준값 {CODE}.{key}", "미지정", wanted, None,
+                       "지정하면 자동 판정됩니다.", True)
+
+
+def ordered(rows):
+    """판정을 정한 행, 기준 미충족 행, 나머지 순서. 같은 묶음 안에서는 수집 순서를 지킨다."""
+    return sorted(rows, key=lambda row: (not row["decisive"], row["ok"] is not False))
+
+
+def bounded(rows):
+    rows = ordered(rows)
+    if len(rows) <= OBSERVATION_LIMIT:
+        return rows
+    hidden = len(rows) - (OBSERVATION_LIMIT - 1)
+    return rows[:OBSERVATION_LIMIT - 1] + [observation(
+        "(생략)", f"{hidden}개 더 있음", note=f"최대 {OBSERVATION_LIMIT}개까지 표시합니다.")]
+
+
+def lead(rows, limit=3):
+    """판정을 정한 대상 이름 앞부분. bounded()가 남기는 행 안에 항상 들어 있다.
+    이유가 REASON_TEXT를 넘지 않도록 이름 목록은 LEAD_TEXT 안에서 최대 limit개만 넣는다."""
+    names = [row["target"] for row in ordered(rows) if row["decisive"]]
+    shown = names[:1]
+    for name in names[1:limit]:
+        if len(", ".join(shown + [name])) > LEAD_TEXT:
+            break
+        shown.append(name)
+    text = ", ".join(shown)
+    return text + (f" 외 {len(names) - len(shown)}개" if len(names) > len(shown) else "")
+
+
+PARTICLES = {"이/가": "(이)가", "을/를": "을(를)", "은/는": "은(는)", "과/와": "과(와)"}
+
+
+def josa(word, pair):
+    """word에 조사를 붙인다. pair는 '받침 있음/없음' 순서("이/가" 등). 한글은 받침으로, 숫자는 읽는 소리로
+    고른다. 영문 등으로 끝나 읽는 소리를 알 수 없으면 "(이)가"처럼 둘 다 적는다. 끝의 괄호 설명은 건너뛴다."""
+    text = str(word)
+    base = re.sub(r"\s*\([^()]*\)$", "", text).rstrip() or text
+    last = base[-1:]
+    if "가" <= last <= "힣":
+        final = (ord(last) - 0xAC00) % 28 != 0
+    elif last.isdigit():
+        final = last in "013678"
+    else:
+        return text + PARTICLES[pair]
+    return text + pair.split("/")[0 if final else 1]
+
+
+def unresolved_reason(evidence):
+    return (f"자동 판정에 필요한 정보를 얻지 못해(원인: {evidence.rstrip('.')}) 사람이 PostgreSQL 가동 상태, "
+            "접속 권한, 기준값 형식을 확인한 뒤 다시 점검해야 합니다.")
+# <<< observations 공통
+
+
+def collect_evidence():
+    """판정과 evidence만 돌려준다(기존 호출 호환)."""
+    return inspect()[:2]
+
+
 def report():
-    verdict = 2
+    verdict, rows, reason = 2, [], None
     try:
-        verdict, evidence = collect_evidence()
+        verdict, evidence, rows, reason = inspect()
     except ValueError as exc:
         evidence = str(exc)
     except (OSError, subprocess.SubprocessError):
         evidence = "PostgreSQL 실행 상태나 설정을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
-                      "evidence": evidence[:1024]}, ensure_ascii=False))
+                      "evidence": evidence[:1024],
+                      "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
+                      "observations": bounded(rows)}, ensure_ascii=False))
     return verdict
 
 

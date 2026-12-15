@@ -85,10 +85,11 @@ def listed(values, limit=10):
 def missing(key):
     return f"기준값 {CODE}.{key}가 지정되지 않아 판정을 보류합니다."
 
-def collect_evidence():
+def inspect():
     allowed = names(baseline(), "allowed_owners") or set()
     usable, skipped = databases()
     violations = set()
+    rows, database_rows, owner_rows = [], [], []
     for database in usable:
         owners = query_json("""
             SELECT COALESCE(json_agg(DISTINCT r.rolname), '[]')::text
@@ -100,12 +101,38 @@ def collect_evidence():
               AND n.nspname !~ '^pg_(toast|temp)'
               AND NOT r.rolsuper
             """, database)
-        violations.update(f"{database}:{name}" for name in owners if name not in allowed)
+        found = {name for name in owners if name not in allowed}
+        violations.update(f"{database}:{name}" for name in found)
+        database_rows.append(observation(f"DB {database}", f"일반 역할 소유자 {len(found)}개", "0개", not found,
+                                         "테이블·뷰·시퀀스 등, 슈퍼유저 소유는 제외"))
+        owned = [observation(f"{database}:{name}", "사용자 영역 객체 소유",
+                             "슈퍼유저 또는 허용 역할(allowed_owners)", name in allowed,
+                             "허용 역할(allowed_owners)" if name in allowed else "슈퍼유저가 아닌 일반 역할")
+                 for name in sorted(owners)]
+        owner_rows.extend(owned)
+        rows += [database_rows[-1]] + owned
+    skipped_row = observation("확인하지 못한 DB", f"{skipped}개", "0개", None if skipped else True,
+                              "이름 형식(영문·숫자·_.-, 63자 이하) 밖이라 접속하지 않음")
+    rows.append(skipped_row)
     if violations:
-        return 1, f"일반 역할이 소유한 객체가 있습니다(DB:소유자) {len(violations)}건: {listed(violations)}"
+        for row in owner_rows:
+            row["decisive"] = row["ok"] is False
+        detail = [row for row in owner_rows if row["decisive"]]
+        return (1, f"일반 역할이 소유한 객체가 있습니다(DB:소유자) {len(violations)}건: {listed(violations)}", rows,
+                f"허용되지 않은 일반 역할이 객체를 소유하고 있어({lead(detail)}) 취약입니다.")
     if skipped:
-        return 2, f"DB {len(usable)}개는 이상 없음, 이름 형식 때문에 확인하지 못한 DB {skipped}개가 있습니다."
-    return 0, f"DB {len(usable)}개의 사용자 영역 객체 소유자가 슈퍼유저 또는 허용 역할뿐입니다."
+        skipped_row["decisive"] = True
+        return (2, f"DB {len(usable)}개는 이상 없음, 이름 형식 때문에 확인하지 못한 DB {skipped}개가 있습니다.", rows,
+                f"확인하지 못한 DB {skipped}개는 이름 형식 때문에 자동으로 접속하지 않으므로 사람이 그 DB의 "
+                "객체 소유자를 직접 확인해야 하며, 이 경우는 기준값으로 자동 판정할 수 없습니다.")
+    for row in database_rows:
+        row["decisive"] = True
+    evidence = f"DB {len(usable)}개의 사용자 영역 객체 소유자가 슈퍼유저 또는 허용 역할뿐입니다."
+    if not database_rows:
+        skipped_row["decisive"] = True
+        return 0, evidence, rows, "확인하지 못한 DB 없이 점검할 DB가 0개라 허용되지 않은 소유자가 없으므로 양호입니다."
+    return (0, evidence, rows,
+            f"{lead(database_rows)}의 사용자 영역 객체 소유자가 슈퍼유저 또는 허용 역할뿐이라 양호입니다.")
 
 
 def command(*args):
@@ -115,17 +142,99 @@ def command(*args):
     return result.stdout
 
 
+# >>> observations 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+OBSERVATION_LIMIT = 30
+OBSERVATION_TEXT = 200
+REASON_TEXT = 600  # albatross-mgmt가 verdict_reason을 600자에서 자른다.
+LEAD_TEXT = 200  # 이유에 넣는 대상 이름 목록의 길이. 첫 이름 하나는 길어도 넣는다.
+
+
+def clip(value, limit=OBSERVATION_TEXT):
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def observation(target, current, expected=None, ok=None, note="", decisive=False):
+    """표 한 줄. 비밀번호·해시·접속 문자열·인증서·키 내용은 넣지 않는다."""
+    return {"target": clip(target), "current": clip(current),
+            "expected": None if expected is None else clip(expected),
+            "ok": ok, "note": clip(note), "decisive": bool(decisive)}
+
+
+def baseline_row(key, wanted):
+    return observation(f"기준값 {CODE}.{key}", "미지정", wanted, None,
+                       "지정하면 자동 판정됩니다.", True)
+
+
+def ordered(rows):
+    """판정을 정한 행, 기준 미충족 행, 나머지 순서. 같은 묶음 안에서는 수집 순서를 지킨다."""
+    return sorted(rows, key=lambda row: (not row["decisive"], row["ok"] is not False))
+
+
+def bounded(rows):
+    rows = ordered(rows)
+    if len(rows) <= OBSERVATION_LIMIT:
+        return rows
+    hidden = len(rows) - (OBSERVATION_LIMIT - 1)
+    return rows[:OBSERVATION_LIMIT - 1] + [observation(
+        "(생략)", f"{hidden}개 더 있음", note=f"최대 {OBSERVATION_LIMIT}개까지 표시합니다.")]
+
+
+def lead(rows, limit=3):
+    """판정을 정한 대상 이름 앞부분. bounded()가 남기는 행 안에 항상 들어 있다.
+    이유가 REASON_TEXT를 넘지 않도록 이름 목록은 LEAD_TEXT 안에서 최대 limit개만 넣는다."""
+    names = [row["target"] for row in ordered(rows) if row["decisive"]]
+    shown = names[:1]
+    for name in names[1:limit]:
+        if len(", ".join(shown + [name])) > LEAD_TEXT:
+            break
+        shown.append(name)
+    text = ", ".join(shown)
+    return text + (f" 외 {len(names) - len(shown)}개" if len(names) > len(shown) else "")
+
+
+PARTICLES = {"이/가": "(이)가", "을/를": "을(를)", "은/는": "은(는)", "과/와": "과(와)"}
+
+
+def josa(word, pair):
+    """word에 조사를 붙인다. pair는 '받침 있음/없음' 순서("이/가" 등). 한글은 받침으로, 숫자는 읽는 소리로
+    고른다. 영문 등으로 끝나 읽는 소리를 알 수 없으면 "(이)가"처럼 둘 다 적는다. 끝의 괄호 설명은 건너뛴다."""
+    text = str(word)
+    base = re.sub(r"\s*\([^()]*\)$", "", text).rstrip() or text
+    last = base[-1:]
+    if "가" <= last <= "힣":
+        final = (ord(last) - 0xAC00) % 28 != 0
+    elif last.isdigit():
+        final = last in "013678"
+    else:
+        return text + PARTICLES[pair]
+    return text + pair.split("/")[0 if final else 1]
+
+
+def unresolved_reason(evidence):
+    return (f"자동 판정에 필요한 정보를 얻지 못해(원인: {evidence.rstrip('.')}) 사람이 PostgreSQL 가동 상태, "
+            "접속 권한, 기준값 형식을 확인한 뒤 다시 점검해야 합니다.")
+# <<< observations 공통
+
+
+def collect_evidence():
+    """판정과 evidence만 돌려준다(기존 호출 호환)."""
+    return inspect()[:2]
+
+
 def report():
-    verdict = 2
+    verdict, rows, reason = 2, [], None
     try:
-        verdict, evidence = collect_evidence()
+        verdict, evidence, rows, reason = inspect()
     except ValueError as exc:
         evidence = str(exc)
     except (OSError, subprocess.SubprocessError):
         evidence = "PostgreSQL 실행 상태나 설정을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
-                      "evidence": evidence[:1024]}, ensure_ascii=False))
+                      "evidence": evidence[:1024],
+                      "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
+                      "observations": bounded(rows)}, ensure_ascii=False))
     return verdict
 
 

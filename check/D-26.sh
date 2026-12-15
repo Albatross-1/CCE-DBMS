@@ -95,22 +95,62 @@ def normalized(value):
     return str(value).strip().lower()
 
 
-def collect_evidence():
+SECRET_SETTING = re.compile(r"conninfo|password|passphrase|secret|key|command")
+NOTES = {"logging_collector": "로그를 파일로 저장, 바꾸려면 재시작 필요(postmaster)",
+         "log_connections": "접속 기록", "log_disconnections": "접속 종료 기록",
+         "log_statement": "SQL 문 기록 범위"}
+
+
+def hidden(key, text):
+    """접속 문자열·명령이 들어갈 수 있는 설정은 값을 보이지 않는다. evidence와 observations에 같이 쓴다."""
+    return "(값 숨김)" if SECRET_SETTING.search(key) else text
+
+
+def shown(key, value):
+    return hidden(key, "(설정 없음)" if value is None else str(value))
+
+
+def inspect():
     required = baseline().get("required_settings") or {}
     if not isinstance(required, dict) or not all(isinstance(key, str) and SETTING.fullmatch(key) for key in required):
         raise ValueError(f"기준값 {CODE}.required_settings는 '설정 이름: 값' 형식이어야 합니다.")
     keys = sorted({"logging_collector", *INFO, *required})
     pairs = ", ".join(f"'{key}', current_setting('{key}', true)" for key in keys)
     values = query_json(f"SELECT json_build_object({pairs})::text")
-    shown = ", ".join(f"{key}={values.get(key)}" for key in ("logging_collector", *INFO))
+    summary = ", ".join(f"{key}={values.get(key)}" for key in ("logging_collector", *INFO))
+    rows = []
+    for key in ["logging_collector", *INFO, *sorted(set(required) - {"logging_collector", *INFO})]:
+        if key in required:
+            expected, note = normalized(required[key]), "기관 정책(required_settings)"
+        elif key == "logging_collector":
+            expected, note = "on", ""
+        else:
+            expected, note = None, "참고(기준값 없음)"
+        ok = None if expected is None else normalized(values.get(key)) == expected
+        detail = ", ".join(item for item in (NOTES.get(key, ""), note, "노드별 설정") if item)
+        rows.append(observation(key, shown(key, values.get(key)),
+                                None if expected is None else shown(key, expected), ok, detail))
+    collector = rows[0]
     if normalized(values.get("logging_collector")) != "on":
-        return 1, f"감사 로그 저장(logging_collector)이 꺼져 있습니다. {shown}"
-    different = [f"{key}={values.get(key)}(기준 {normalized(value)})" for key, value in required.items()
+        collector.update(expected="on", ok=False, decisive=True)
+        return (1, f"감사 로그 저장(logging_collector)이 꺼져 있습니다. {summary}", rows,
+                "logging_collector 설정이 off 상태라(바꾸려면 재시작 필요) 감사 기록이 파일로 남지 않아 취약입니다.")
+    different = [f"{key}={hidden(key, values.get(key))}(기준 {hidden(key, normalized(value))})"
+                 for key, value in required.items()
                  if normalized(values.get(key)) != normalized(value)]
     if different:
-        return 1, f"감사 로그 정책과 다른 설정 {len(different)}건: {', '.join(different[:10])}"
+        for row in rows:
+            row["decisive"] = row["target"] in required and row["ok"] is False
+        return (1, f"감사 로그 정책과 다른 설정 {len(different)}건: {', '.join(different[:10])}", rows,
+                f"{josa(lead(rows), '이/가')} 기관 감사 기록 정책(required_settings)과 달라 취약입니다.")
     policy = f", 정책 설정 {len(required)}건 일치" if required else ""
-    return 0, f"logging_collector가 켜져 있습니다{policy}. {shown}"
+    for row in rows:
+        row["decisive"] = row["target"] == "logging_collector" or row["target"] in required
+    if required:
+        return (0, f"logging_collector가 켜져 있습니다{policy}. {summary}", rows,
+                f"{josa(lead(rows), '이/가')} 감사 기록 기준(logging_collector=on, required_settings)과 같아 양호입니다.")
+    return (0, f"logging_collector가 켜져 있습니다{policy}. {summary}", rows,
+            "logging_collector 설정이 on 상태라 감사 기록이 파일로 남고, 기관 정책 설정은 지정되지 않아 이것만 확인해 양호입니다.")
 
 
 def command(*args):
@@ -120,17 +160,99 @@ def command(*args):
     return result.stdout
 
 
+# >>> observations 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+OBSERVATION_LIMIT = 30
+OBSERVATION_TEXT = 200
+REASON_TEXT = 600  # albatross-mgmt가 verdict_reason을 600자에서 자른다.
+LEAD_TEXT = 200  # 이유에 넣는 대상 이름 목록의 길이. 첫 이름 하나는 길어도 넣는다.
+
+
+def clip(value, limit=OBSERVATION_TEXT):
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def observation(target, current, expected=None, ok=None, note="", decisive=False):
+    """표 한 줄. 비밀번호·해시·접속 문자열·인증서·키 내용은 넣지 않는다."""
+    return {"target": clip(target), "current": clip(current),
+            "expected": None if expected is None else clip(expected),
+            "ok": ok, "note": clip(note), "decisive": bool(decisive)}
+
+
+def baseline_row(key, wanted):
+    return observation(f"기준값 {CODE}.{key}", "미지정", wanted, None,
+                       "지정하면 자동 판정됩니다.", True)
+
+
+def ordered(rows):
+    """판정을 정한 행, 기준 미충족 행, 나머지 순서. 같은 묶음 안에서는 수집 순서를 지킨다."""
+    return sorted(rows, key=lambda row: (not row["decisive"], row["ok"] is not False))
+
+
+def bounded(rows):
+    rows = ordered(rows)
+    if len(rows) <= OBSERVATION_LIMIT:
+        return rows
+    hidden = len(rows) - (OBSERVATION_LIMIT - 1)
+    return rows[:OBSERVATION_LIMIT - 1] + [observation(
+        "(생략)", f"{hidden}개 더 있음", note=f"최대 {OBSERVATION_LIMIT}개까지 표시합니다.")]
+
+
+def lead(rows, limit=3):
+    """판정을 정한 대상 이름 앞부분. bounded()가 남기는 행 안에 항상 들어 있다.
+    이유가 REASON_TEXT를 넘지 않도록 이름 목록은 LEAD_TEXT 안에서 최대 limit개만 넣는다."""
+    names = [row["target"] for row in ordered(rows) if row["decisive"]]
+    shown = names[:1]
+    for name in names[1:limit]:
+        if len(", ".join(shown + [name])) > LEAD_TEXT:
+            break
+        shown.append(name)
+    text = ", ".join(shown)
+    return text + (f" 외 {len(names) - len(shown)}개" if len(names) > len(shown) else "")
+
+
+PARTICLES = {"이/가": "(이)가", "을/를": "을(를)", "은/는": "은(는)", "과/와": "과(와)"}
+
+
+def josa(word, pair):
+    """word에 조사를 붙인다. pair는 '받침 있음/없음' 순서("이/가" 등). 한글은 받침으로, 숫자는 읽는 소리로
+    고른다. 영문 등으로 끝나 읽는 소리를 알 수 없으면 "(이)가"처럼 둘 다 적는다. 끝의 괄호 설명은 건너뛴다."""
+    text = str(word)
+    base = re.sub(r"\s*\([^()]*\)$", "", text).rstrip() or text
+    last = base[-1:]
+    if "가" <= last <= "힣":
+        final = (ord(last) - 0xAC00) % 28 != 0
+    elif last.isdigit():
+        final = last in "013678"
+    else:
+        return text + PARTICLES[pair]
+    return text + pair.split("/")[0 if final else 1]
+
+
+def unresolved_reason(evidence):
+    return (f"자동 판정에 필요한 정보를 얻지 못해(원인: {evidence.rstrip('.')}) 사람이 PostgreSQL 가동 상태, "
+            "접속 권한, 기준값 형식을 확인한 뒤 다시 점검해야 합니다.")
+# <<< observations 공통
+
+
+def collect_evidence():
+    """판정과 evidence만 돌려준다(기존 호출 호환)."""
+    return inspect()[:2]
+
+
 def report():
-    verdict = 2
+    verdict, rows, reason = 2, [], None
     try:
-        verdict, evidence = collect_evidence()
+        verdict, evidence, rows, reason = inspect()
     except ValueError as exc:
         evidence = str(exc)
     except (OSError, subprocess.SubprocessError):
         evidence = "PostgreSQL 실행 상태나 설정을 읽지 못했습니다."
     print(json.dumps({"schema_version": 1, "code": CODE,
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
-                      "evidence": evidence[:1024]}, ensure_ascii=False))
+                      "evidence": evidence[:1024],
+                      "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
+                      "observations": bounded(rows)}, ensure_ascii=False))
     return verdict
 
 
