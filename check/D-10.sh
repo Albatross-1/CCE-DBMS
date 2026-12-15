@@ -295,6 +295,165 @@ def unresolved_reason(evidence):
 # <<< observations 공통
 
 
+# >>> fix_snippet 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+SNIPPET_LINES = 20
+SNIPPET_TEXT = 200
+COMMENT = {"sql": "--", "ini": "#", "shell": "#", "json": "//"}
+WRITER = "실행: writer(primary)에서만"
+EVERY_NODE = "실행: 모든 노드에서 각각"
+APPROVE = "현재 상태를 그대로 승인하는 값입니다. 불필요한 항목을 빼고 넣으세요"
+JSON_HEADER = "cce-baseline.json 최상위 객체에 추가(앞 항목 뒤 쉼표 필요, // 주석은 지우고 넣기) | 재시작: 불필요"
+# albatross-mgmt SECRET_PATTERNS와 같은 대상에 SQL 비밀번호 상수(PASSWORD '…')를 더했다.
+# 하나라도 걸리면 조각 전체를 버린다(줄만 빼면 잘못된 조치가 됨).
+SNIPPET_SECRETS = (
+    re.compile(r"\bPASSWORD\s+E?'", re.I),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*-----"),
+    re.compile(r"SCRAM-SHA-256\$[^\s,;'\"]+"),
+    re.compile(r"\bmd5[0-9a-fA-F]{32}\b"),
+    re.compile(r"\bpostgres(?:ql)?://\S+", re.I),
+    re.compile(r"\b(\w*password|PGPASSWORD|sslkey)(\s*[=:]\s*)(?!\(값 숨김\))(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)", re.I),
+)
+
+
+def quoted(name):
+    """SQL 식별자. 큰따옴표는 두 번 쓴다."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def literal(value):
+    """SQL 문자열 상수. 작은따옴표는 두 번 쓴다."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def fix_line(language, code, current, warn=""):
+    """실행 줄 하나. 끝에 '현재:' 주석(필요하면 주의 문구)을 붙인다. 200자를 넘으면 현재값만 줄이고,
+    실행 부분이 너무 길면 실행 줄 대신 안내 주석을 돌려준다."""
+    mark = COMMENT[language]
+    tail = f"   {mark} 현재: "
+    extra = f" | {warn}" if warn else ""
+    room = SNIPPET_TEXT - len(code) - len(tail) - len(extra)
+    if room < 10:
+        return note_line(language, "줄이 너무 길어 생략했습니다. 현재 상태 표를 참고해 직접 고치세요", current)
+    return code + tail + clip(current, room) + extra
+
+
+def note_line(language, text, current=None):
+    """주석만 있는 줄. current가 있으면 끝에 '(현재: …)'를 붙인다."""
+    mark = COMMENT[language]
+    if current is None:
+        return clip(f"{mark} {text}", SNIPPET_TEXT)
+    tail = f" (현재: {clip(current, 80)})"
+    return clip(f"{mark} {text}", SNIPPET_TEXT - len(tail)) + tail
+
+
+def json_key(key, value, current, comma=True):
+    """JSON 조각 한 줄. 현재값은 // 주석으로 붙인다."""
+    code = json.dumps(key, ensure_ascii=False) + ": " + json.dumps(value, ensure_ascii=False) + ("," if comma else "")
+    return fix_line("json", code, current)
+
+
+def baseline_missing(rows):
+    return any(row["target"].startswith(f"기준값 {CODE}.") and row["current"] == "미지정" for row in rows)
+
+
+def failed(rows):
+    return [row for row in rows if row["ok"] is False]
+
+
+def protected(row):
+    return "보호 역할" in (row.get("note") or "")
+
+
+def finished(made):
+    """(언어, 제목, 머리 줄, 줄 목록[, 꼬리 줄 목록])을 결과 형식으로 만든다. 머리 줄 포함 최대 20줄, 줄당 200자.
+    넘치면 가운데 줄을 줄이고 생략 수를 적는다. 꼬리 줄(reload, JSON 닫는 괄호)은 항상 남긴다."""
+    if not made:
+        return None
+    language, title, header, lines = made[:4]
+    footer = list(made[4]) if len(made) > 4 else []
+    lines = [line for line in lines if line]
+    if not lines:
+        return None
+    mark = COMMENT[language]
+    room = SNIPPET_LINES - 1 - len(footer)
+    if len(lines) > room:
+        rest = len(lines) - (room - 1)
+        lines = lines[:room - 1] + [f"{mark} … 외 {rest}줄은 현재 상태 표(observations)를 참고해 같은 방식으로 고치세요."]
+    body = [note_line(language, header)] + lines + footer
+    body = [line[:SNIPPET_TEXT] for line in body]
+    title = clip(title)
+    text = "\n".join([title] + body)
+    if any(pattern.search(text) for pattern in SNIPPET_SECRETS):
+        return None
+    return {"language": language, "title": title, "lines": body}
+
+
+def fix_snippet(status, rows):
+    """양호·수집 실패면 None. 취약이면 기준을 어긴 설정만 고치는 줄, 기준값 누락으로 수동 확인이면
+    cce-baseline.json에 넣을 조각. 비밀번호·해시·접속 문자열·키는 넣지 않는다."""
+    if status == "pass" or not rows or (status == "unknown" and not baseline_missing(rows)):
+        return None
+    try:
+        return finished(fix(status, rows))
+    except Exception:  # 조각을 만들지 못해도 점검 결과는 그대로 낸다.
+        return None
+# <<< fix_snippet 공통
+
+
+def permitted(address, allowed):
+    """고칠 줄의 주소가 이미 허용 CIDR 안(또는 로컬)인지. 해석할 수 없으면 밖으로 본다."""
+    if address == "samehost":
+        return True
+    try:
+        subnet = network(address, None)
+        return subnet.is_loopback or within(subnet, [ipaddress.ip_network(item, strict=False) for item in allowed])
+    except (TypeError, ValueError):
+        return False
+
+
+def loopback(address):
+    """127.0.0.0/8·::1/128 안의 주소(또는 localhost)인지. 해석할 수 없으면 원격으로 본다."""
+    if address == "localhost":
+        return True
+    try:
+        return network(address, None).is_loopback
+    except (TypeError, ValueError):
+        return False
+
+
+def fix(status, rows):
+    """기준을 어긴 pg_hba 규칙을 고친 줄로 보여 준다(trust → scram-sha-256, 허용 CIDR 밖 → 허용 CIDR)."""
+    rules = [row for row in rows if row["target"].startswith("pg_hba 줄 ")]
+    if status == "unknown":
+        remote = [row["current"].split()[3] for row in rules if row["ok"] is None and len(row["current"].split()) == 5]
+        line = json_key(CODE, {"allowed_cidrs": ["<VPC CIDR, 예: 10.0.0.0/16>"]},
+                        "기준값 미지정, 원격 허용 주소 " + (", ".join(remote) or "없음"), comma=False)
+        return "json", f"{CODE} 기준값 추가 — 자리표시자를 Terraform VPC CIDR로 바꾸세요", JSON_HEADER, [line]
+    allowed = baseline().get("allowed_cidrs") or []
+    lines, cautions = [], []
+    for row in failed(rules):
+        parts = row["current"].split()
+        number = row["target"][len("pg_hba 줄 "):]
+        if len(parts) != 5:
+            lines.append(note_line("ini", f"pg_hba {number}행은 직접 고치세요", row["current"]))
+            continue
+        kind, database, user, address, method = parts
+        if method == "trust" and loopback(address):
+            cautions.append(note_line("ini", "주의! Patroni·로컬 복제가 이 규칙을 쓸 수 있습니다. 바꾸기 전에 확인하세요.",
+                                      f"{number}행 {row['current']}"))
+            continue
+        if method == "trust":
+            method = "scram-sha-256"
+        if allowed and not permitted(address, allowed):
+            address = allowed[0]
+        lines.append(fix_line("ini", " ".join([kind, database, user, address, method]), f"{number}행 {row['current']}"))
+    if allowed and len(allowed) > 1:
+        lines.append(note_line("ini", f"허용 CIDR이 여러 개면 맞는 대역으로 바꾸세요: {', '.join(allowed)}"))
+    return ("ini", "pg_hba.conf 고칠 줄",
+            f"{EVERY_NODE} pg_hba.conf(Patroni는 patronictl edit-config의 postgresql.pg_hba) 수정 후 reload | 재시작: 불필요",
+            cautions + lines)
+
+
 def collect_evidence():
     """판정과 evidence만 돌려준다(기존 호출 호환)."""
     return inspect()[:2]
@@ -312,7 +471,8 @@ def report():
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
                       "evidence": evidence[:1024],
                       "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
-                      "observations": bounded(rows)}, ensure_ascii=False))
+                      "observations": bounded(rows),
+                      "fix_snippet": fix_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows)}, ensure_ascii=False))
     return verdict
 
 

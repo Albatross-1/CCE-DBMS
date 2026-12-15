@@ -216,6 +216,142 @@ def unresolved_reason(evidence):
 # <<< observations 공통
 
 
+# >>> fix_snippet 공통: 12개 check에 같은 내용으로 들어 있다. 고칠 때는 모두 함께 고친다.
+SNIPPET_LINES = 20
+SNIPPET_TEXT = 200
+COMMENT = {"sql": "--", "ini": "#", "shell": "#", "json": "//"}
+WRITER = "실행: writer(primary)에서만"
+EVERY_NODE = "실행: 모든 노드에서 각각"
+APPROVE = "현재 상태를 그대로 승인하는 값입니다. 불필요한 항목을 빼고 넣으세요"
+JSON_HEADER = "cce-baseline.json 최상위 객체에 추가(앞 항목 뒤 쉼표 필요, // 주석은 지우고 넣기) | 재시작: 불필요"
+# albatross-mgmt SECRET_PATTERNS와 같은 대상에 SQL 비밀번호 상수(PASSWORD '…')를 더했다.
+# 하나라도 걸리면 조각 전체를 버린다(줄만 빼면 잘못된 조치가 됨).
+SNIPPET_SECRETS = (
+    re.compile(r"\bPASSWORD\s+E?'", re.I),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*-----"),
+    re.compile(r"SCRAM-SHA-256\$[^\s,;'\"]+"),
+    re.compile(r"\bmd5[0-9a-fA-F]{32}\b"),
+    re.compile(r"\bpostgres(?:ql)?://\S+", re.I),
+    re.compile(r"\b(\w*password|PGPASSWORD|sslkey)(\s*[=:]\s*)(?!\(값 숨김\))(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)", re.I),
+)
+
+
+def quoted(name):
+    """SQL 식별자. 큰따옴표는 두 번 쓴다."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def literal(value):
+    """SQL 문자열 상수. 작은따옴표는 두 번 쓴다."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def fix_line(language, code, current, warn=""):
+    """실행 줄 하나. 끝에 '현재:' 주석(필요하면 주의 문구)을 붙인다. 200자를 넘으면 현재값만 줄이고,
+    실행 부분이 너무 길면 실행 줄 대신 안내 주석을 돌려준다."""
+    mark = COMMENT[language]
+    tail = f"   {mark} 현재: "
+    extra = f" | {warn}" if warn else ""
+    room = SNIPPET_TEXT - len(code) - len(tail) - len(extra)
+    if room < 10:
+        return note_line(language, "줄이 너무 길어 생략했습니다. 현재 상태 표를 참고해 직접 고치세요", current)
+    return code + tail + clip(current, room) + extra
+
+
+def note_line(language, text, current=None):
+    """주석만 있는 줄. current가 있으면 끝에 '(현재: …)'를 붙인다."""
+    mark = COMMENT[language]
+    if current is None:
+        return clip(f"{mark} {text}", SNIPPET_TEXT)
+    tail = f" (현재: {clip(current, 80)})"
+    return clip(f"{mark} {text}", SNIPPET_TEXT - len(tail)) + tail
+
+
+def json_key(key, value, current, comma=True):
+    """JSON 조각 한 줄. 현재값은 // 주석으로 붙인다."""
+    code = json.dumps(key, ensure_ascii=False) + ": " + json.dumps(value, ensure_ascii=False) + ("," if comma else "")
+    return fix_line("json", code, current)
+
+
+def baseline_missing(rows):
+    return any(row["target"].startswith(f"기준값 {CODE}.") and row["current"] == "미지정" for row in rows)
+
+
+def failed(rows):
+    return [row for row in rows if row["ok"] is False]
+
+
+def protected(row):
+    return "보호 역할" in (row.get("note") or "")
+
+
+def finished(made):
+    """(언어, 제목, 머리 줄, 줄 목록[, 꼬리 줄 목록])을 결과 형식으로 만든다. 머리 줄 포함 최대 20줄, 줄당 200자.
+    넘치면 가운데 줄을 줄이고 생략 수를 적는다. 꼬리 줄(reload, JSON 닫는 괄호)은 항상 남긴다."""
+    if not made:
+        return None
+    language, title, header, lines = made[:4]
+    footer = list(made[4]) if len(made) > 4 else []
+    lines = [line for line in lines if line]
+    if not lines:
+        return None
+    mark = COMMENT[language]
+    room = SNIPPET_LINES - 1 - len(footer)
+    if len(lines) > room:
+        rest = len(lines) - (room - 1)
+        lines = lines[:room - 1] + [f"{mark} … 외 {rest}줄은 현재 상태 표(observations)를 참고해 같은 방식으로 고치세요."]
+    body = [note_line(language, header)] + lines + footer
+    body = [line[:SNIPPET_TEXT] for line in body]
+    title = clip(title)
+    text = "\n".join([title] + body)
+    if any(pattern.search(text) for pattern in SNIPPET_SECRETS):
+        return None
+    return {"language": language, "title": title, "lines": body}
+
+
+def fix_snippet(status, rows):
+    """양호·수집 실패면 None. 취약이면 기준을 어긴 설정만 고치는 줄, 기준값 누락으로 수동 확인이면
+    cce-baseline.json에 넣을 조각. 비밀번호·해시·접속 문자열·키는 넣지 않는다."""
+    if status == "pass" or not rows or (status == "unknown" and not baseline_missing(rows)):
+        return None
+    try:
+        return finished(fix(status, rows))
+    except Exception:  # 조각을 만들지 못해도 점검 결과는 그대로 낸다.
+        return None
+# <<< fix_snippet 공통
+
+
+PRIVILEGES = {"superuser": "NOSUPERUSER", "createrole": "NOCREATEROLE", "createdb": "NOCREATEDB",
+              "replication": "NOREPLICATION", "bypassrls": "NOBYPASSRLS"}
+
+
+def fix(status, rows):
+    """허용되지 않은 관리 특성 회수. 슈퍼유저·복제 특성과 postgres는 주의 주석만 남긴다."""
+    granted = []
+    for row in rows:
+        name, separator, attr = row["target"][:-1].rpartition("(")
+        if separator and row["target"].endswith(")") and attr in PRIVILEGES:
+            granted.append((name, attr, row))
+    if status == "unknown":
+        lines = [fix_line("json", json.dumps(CODE) + ': {"allowed": {', f"기준값 미지정, 관리 특성 부여 {len(granted)}건")]
+        for index, attr in enumerate(PRIVILEGES):
+            holders = sorted(name for name, found, _ in granted if found == attr)
+            lines.append("  " + json_key(attr, holders, f"{attr} 보유 {len(holders)}개", index < len(PRIVILEGES) - 1))
+        return "json", f"{CODE} 기준값 추가 — {APPROVE}", JSON_HEADER, lines, ["}}"]
+    lines, cautions = [], []
+    for name, attr, row in granted:
+        if row["ok"] is not False:
+            continue
+        if attr in ("superuser", "replication") or name == "postgres":
+            cautions.append(note_line("sql", f"주의! {quoted(name)}의 {attr.upper()} 회수는 자동 조치하지 않습니다"
+                                             f"(Patroni·복제·관리 작업이 멈출 수 있음). 영향 확인 후 직접 회수하거나 "
+                                             f"allowed.{attr}에 추가하세요", f"{attr.upper()}, allowed.{attr}에 없음"))
+        else:
+            lines.append(fix_line("sql", f"ALTER ROLE {quoted(name)} {PRIVILEGES[attr]};",
+                                  f"{attr.upper()}, allowed.{attr}에 없음"))
+    return "sql", "허용되지 않은 관리 특성 회수", f"{WRITER} | 재시작: 불필요", cautions + lines
+
+
 def collect_evidence():
     """판정과 evidence만 돌려준다(기존 호출 호환)."""
     return inspect()[:2]
@@ -233,7 +369,8 @@ def report():
                       "status": "pass" if verdict == 0 else "fail" if verdict == 1 else "unknown",
                       "evidence": evidence[:1024],
                       "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
-                      "observations": bounded(rows)}, ensure_ascii=False))
+                      "observations": bounded(rows),
+                      "fix_snippet": fix_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows)}, ensure_ascii=False))
     return verdict
 
 

@@ -71,6 +71,26 @@ D-01, D-02, D-03, D-04, D-06, D-08, D-10, D-11, D-14, D-20, D-25, D-26 check는 
   - D-26: 이름에 `conninfo`, `password`, `key`, `command` 등이 들어간 설정은 값 대신 `(값 숨김)`을 넣습니다. `evidence`에도 같은 규칙을 적용하며, 판정(`status`)은 바뀌지 않습니다.
 - albatross-mgmt는 verdict_reason과 observations를 DBMS 항목 상세의 '현재 상태' 표로 보여 줍니다. `evidence_items`는 mgmt가 evidence 뒤에 덧붙이는 필드라서 이 이름은 쓰지 않습니다.
 
+### 결과 JSON의 fix_snippet
+
+같은 12개 check는 `fix_snippet`도 넣습니다. 고쳐야 할 부분만 담은 짧은 조각이며, 기존 `status`, `evidence`, `verdict_reason`, `observations`와 종료 코드는 그대로입니다. 조각은 수집한 `observations` 행과 기준값만 보고 만들기 때문에 조각을 만들다 실패해도 `fix_snippet`만 `null`이 됩니다.
+
+```json
+"fix_snippet": {"language": "sql", "title": "허용 목록 밖 로그인 역할 잠금",
+  "lines": ["-- 실행: writer(primary)에서만 | 재시작: 불필요",
+            "-- 주의! \"replicator\"는 보호 역할(postgres·슈퍼유저·복제)이라 자동 조치하지 않습니다. ... (현재: 로그인 가능, allowed_roles에 없음)",
+            "ALTER ROLE \"intruder\" NOLOGIN;   -- 현재: 로그인 가능, allowed_roles에 없음"]}
+```
+
+- `language`는 `sql`, `ini`(pg_hba 줄), `json`, `shell` 중 하나입니다. 첫 줄은 실행 위치(writer만 또는 모든 노드)와 재시작 필요 여부를 적은 주석입니다.
+- 양호이거나 수집 오류로 `unknown`이면 `null`입니다. 취약이면 기준을 어긴 대상만 고치는 줄을 넣고, 실행 줄마다 끝에 `현재:` 주석으로 지금 값을 붙입니다.
+- 기준값이 없어 `unknown`이면 `cce-baseline.json`에 넣을 JSON 조각을 줍니다(D-02, D-03, D-04, D-06, D-10, D-25). D-02·D-04·D-06 조각은 현재 상태로 채우므로 제목에 "현재 상태를 그대로 승인하는 값입니다. 불필요한 항목을 빼고 넣으세요"를 적습니다. D-03·D-10·D-25는 예시값이나 자리표시자를 넣습니다. `//` 주석은 지우고 넣어야 합니다.
+- 자동 조치가 위험한 대상은 실행 줄 없이 `주의!` 주석만 남깁니다. 보호 역할(postgres·슈퍼유저·복제), SUPERUSER·REPLICATION 회수, D-06의 postgres 원격 사용, D-20의 소유자 변경, D-26의 `logging_collector`(켜면 로그가 파일로 가서 Telegraf→Loki 수집이 끊김), D-26의 값 숨김 설정이 여기에 해당합니다. D-10의 loopback(127.0.0.0/8, ::1/128) trust 규칙은 Patroni·로컬 복제가 쓸 수 있어 `주의!`로만 남기고, 원격 주소 규칙만 고친 줄을 줍니다. D-14는 `chmod` 줄만 주고, 소유자가 root·postgres가 아니면 `chown` 대신 `주의!`로 확인을 요청합니다. D-25는 재시작 순서를 `주의!`로 적고, 패키지 명령 위에 이름을 먼저 확인하는 주석 (`rpm -qa 'postgresql*'`, Debian 계열은 `dpkg -l 'postgresql*'`)을 넣습니다.
+- D-03의 `VALID UNTIL` 줄은 점검 날짜에 `max_password_days`를 더한 날짜를 쓰고, 만료 전에 비밀번호를 바꾸지 않으면 앱 접속이 끊긴다는 `주의!`를 함께 붙입니다.
+- 비밀번호·해시·접속 문자열·키는 넣지 않습니다. 비밀번호를 바꿔야 하면 psql의 `\password 역할명`만 안내합니다. mgmt의 `SECRET_PATTERNS`와 SQL 비밀번호 상수(`PASSWORD '…'`) 가운데 하나라도 걸리면 조각 전체를 `null`로 바꿉니다. D-06 원격 세션은 개수만 적습니다.
+- 최대 20줄, 줄당 200자입니다. 넘치면 줄인 자리에 "… 외 N줄은 현재 상태 표(observations)를 참고해 같은 방식으로 고치세요." 줄을 넣습니다. D-26의 `SELECT pg_reload_conf();`와 JSON 닫는 괄호는 잘리지 않습니다.
+- 역할·DB 이름은 큰따옴표로, 문자열은 작은따옴표로, 파일 경로는 셸 인용으로 감쌉니다.
+
 ## 조치 스크립트 (fix/)
 
 `check/`의 PostgreSQL 점검 항목에 대응하는 조치 스크립트입니다. 계약(옵션, 출력 JSON, 종료 코드, 백업 ID)은 CCE-UNIX `fix/`의 `contract_version 2`와 같습니다.
@@ -300,6 +320,11 @@ sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
   - `observations`의 형식, 30개·200자 제한, 생략 표시, 정렬 순서
   - `verdict_reason`과 `decisive`의 일치, `unknown`일 때 기준값 안내
   - 비밀값 미포함, 공통 보조 코드가 12개 파일에서 같은지
+- `tests/test_fix_snippet.py`: 같은 가짜 응답으로 12개 check의 `fix_snippet`을 확인합니다.
+  - 형식, 20줄·200자 제한, 생략 표시와 꼬리 줄 유지
+  - 양호·수집 오류일 때 `null`, 기준값이 없을 때만 JSON 조각
+  - 비밀값 미포함, 보호 대상은 `주의!`만, 식별자 인용
+  - 조각 생성이 실패해도 기존 네 필드와 종료 코드가 같은지
 - `tests/test_fix_describe.py`: `--describe` 계약, 권한 없는 실행 거부, 스크립트 구문, `require_consent()`의 결과 필드(`consent_required`, `consent_flag`)를 확인합니다.
 - `tests/test_fix_pg.py`: 가짜 PostgreSQL로 백업 기록, RESET 판단, 노드·클러스터 검증, 적용 후 변경 감지를 확인합니다. D-26의 설정 계획(기준값, context 분류, 값 정규화, 동의 판단)도 확인합니다.
 - `tests/test_fix_files.py`: 임시 디렉터리의 실제 파일로 D-14 계획(권한 마스크, 소유자, 링크, 하드링크, data_directory 밖 경로, 로그 디렉터리)과 `mode` 백업·복구를 확인합니다.
