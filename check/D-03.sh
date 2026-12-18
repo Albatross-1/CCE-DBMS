@@ -88,6 +88,11 @@ def missing(key):
 def inspect():
     data = query_json("""
         SELECT json_build_object(
+            'database_role', CASE WHEN pg_is_in_recovery() THEN
+                CASE WHEN EXISTS (SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming')
+                     THEN 'streaming' ELSE 'standby' END
+                ELSE 'writer' END,
+            'database_cluster_id', (SELECT system_identifier::text FROM pg_control_system()),
             'roles', COALESCE((SELECT json_agg(json_build_object('name', rolname, 'days',
                 CASE WHEN rolvaliduntil IS NULL OR NOT isfinite(rolvaliduntil) THEN NULL
                      ELSE ceil(extract(epoch FROM rolvaliduntil - CURRENT_TIMESTAMP) / 86400) END,
@@ -98,6 +103,15 @@ def inspect():
                                WHERE error IS NULL AND type LIKE 'host%'
                                  AND auth_method IN ('md5', 'scram-sha-256', 'password')))::text
         """)
+
+    report_metadata = {
+        "database_role": data["database_role"],
+        "database_cluster_id": data["database_cluster_id"],
+    }
+
+    def result(verdict, evidence, rows, reason):
+        return verdict, evidence, rows, reason, report_metadata
+
     section = baseline()
     max_days, complexity = section.get("max_password_days"), section.get("complexity")
     unlimited = {role["name"] for role in data["roles"] if role["days"] is None}
@@ -121,10 +135,10 @@ def inspect():
         for row in rows:
             row["decisive"] = True
         checked = f"역할 {lead(role_rows)}의 만료일과 " if role_rows else ""
-        return (2, summary + ". " + missing("max_password_days/complexity"), rows,
-                f"{josa(f'기준값 {CODE}.max_password_days/complexity', '이/가')} 없어 {checked}shared_preload_libraries의 복잡도 모듈이 "
-                f"기관 정책에 맞는지 사람이 확인해야 하며, {CODE}.max_password_days 값과 {CODE}.complexity 값을 "
-                "지정하면 자동 판정됩니다.")
+        return result(2, summary + ". " + missing("max_password_days/complexity"), rows,
+                      f"{josa(f'기준값 {CODE}.max_password_days/complexity', '이/가')} 없어 {checked}shared_preload_libraries의 복잡도 모듈이 "
+                      f"기관 정책에 맞는지 사람이 확인해야 하며, {CODE}.max_password_days 값과 {CODE}.complexity 값을 "
+                      "지정하면 자동 판정됩니다.")
     if not isinstance(max_days, int) or max_days <= 0 or complexity not in ("passwordcheck", "external"):
         raise ValueError(f"기준값 {CODE}의 max_password_days(양의 정수)와 complexity(passwordcheck|external)를 확인하세요.")
     too_long = {role["name"] for role in data["roles"] if role["days"] is not None and role["days"] > max_days}
@@ -152,14 +166,14 @@ def inspect():
     if problems:
         for row in rows:
             row["decisive"] = row["ok"] is False
-        return (1, summary + ". " + "; ".join(problems), rows,
-                f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료) 또는 복잡도 기준을 어겨 취약입니다.")
+        return result(1, summary + ". " + "; ".join(problems), rows,
+                      f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료) 또는 복잡도 기준을 어겨 취약입니다.")
     for row in [policy] + role_rows:
         row["decisive"] = True
     if not role_rows:
         rows.append(observation("비밀번호 있는 로그인 역할", "0개", f"{max_days}일 이내 만료", True, "", True))
-    return (0, f"{summary}. 모든 비밀번호가 {max_days}일 이내 만료, {rule}", rows,
-            f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료)과 복잡도 기준을 만족해 양호입니다.")
+    return result(0, f"{summary}. 모든 비밀번호가 {max_days}일 이내 만료, {rule}", rows,
+                  f"{josa(lead(rows), '이/가')} 비밀번호 사용기간({max_days}일 이내 만료)과 복잡도 기준을 만족해 양호입니다.")
 
 
 def command(*args):
@@ -387,9 +401,9 @@ def collect_evidence():
 
 
 def report():
-    verdict, rows, reason = 2, [], None
+    verdict, rows, reason, report_metadata = 2, [], None, {}
     try:
-        verdict, evidence, rows, reason = inspect()
+        verdict, evidence, rows, reason, report_metadata = inspect()
     except ValueError as exc:
         evidence = str(exc)
     except (OSError, subprocess.SubprocessError):
@@ -399,7 +413,8 @@ def report():
                       "evidence": evidence[:1024],
                       "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
                       "observations": bounded(rows),
-                      "fix_snippet": fix_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows)}, ensure_ascii=False))
+                      "fix_snippet": fix_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows),
+                      **report_metadata}, ensure_ascii=False))
     return verdict
 
 

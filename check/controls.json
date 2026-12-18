@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "product_scope": {
+    "supported_dbms": ["PostgreSQL"],
+    "version_policy": "The checks inspect the installed PostgreSQL server at runtime. Integration coverage in this repository targets PostgreSQL 16; other major versions are not claimed as integration-tested.",
+    "other_products": "Oracle, SQL Server, and Windows-only controls are represented as not_applicable for a PostgreSQL target. Their checks and remediation are not implemented for those products."
+  },
+  "source": {
+    "title": "2026 주요정보통신기반시설 기술적 취약점 분석·평가 방법 상세가이드",
+    "publisher": "한국인터넷진흥원(KISA)",
+    "url": "https://www.kisa.or.kr/2060204/form?lang_type=KO&postSeq=22",
+    "checklist_pages": "594-595",
+    "detail_pages": "Per-control page numbers are recorded only where the original check script cites them."
+  },
+  "controls": {
+    "D-01": {"title":"기본 계정의 비밀번호, 정책 등을 변경하여 사용","assessment":"automated","implementation":"implemented","baseline_keys":[],"fix_mode":"manual","restart":"no; reload may be needed after pg_hba change","node_scope":"cluster_or_managed_configuration","source_page":596},
+    "D-02": {"title":"데이터베이스의 불필요 계정을 제거하거나, 잠금설정 후 사용","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["allowed_roles"],"fix_mode":"automatic_with_consent","restart":"no","node_scope":"primary_only; role changes replicate","source_page":600},
+    "D-03": {"title":"비밀번호의 사용기간 및 복잡도를 기관의 정책에 맞도록 설정","assessment":"automated_with_baseline_and_manual_complexity_review","implementation":"implemented","baseline_keys":["max_password_days","complexity","expiry_roles"],"fix_mode":"automatic_with_consent_for_expiry; complexity_is_manual","restart":"complexity_module_may_require_restart","node_scope":"primary_only_for_role_expiry","source_page":603},
+    "D-04": {"title":"데이터베이스 관리자 권한을 꼭 필요한 계정 및 그룹에 대해서만 허용","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["allowed"],"fix_mode":"manual","restart":"no","node_scope":"cluster_role_state","source_page":608},
+    "D-05": {"title":"비밀번호 재사용에 대한 제약 설정","assessment":"manual_external_identity_policy","implementation":"manual_review_required","baseline_keys":[],"fix_mode":"manual","restart":"identity_provider_dependent","node_scope":"external_identity_provider"},
+    "D-06": {"title":"DB 사용자 계정을 개별적으로 부여하여 사용","assessment":"automated_with_baseline_and_session_review","implementation":"implemented","baseline_keys":["account_owners"],"fix_mode":"manual","restart":"no","node_scope":"cluster_role_state"},
+    "D-07": {"title":"root 권한으로 서비스 구동 제한","assessment":"automated_os_process_inspection","implementation":"implemented","baseline_keys":[],"fix_mode":"manual","restart":"yes_if_service_account_is_changed","node_scope":"each_host"},
+    "D-08": {"title":"안전한 암호화 알고리즘 사용","assessment":"automated","implementation":"implemented","baseline_keys":[],"fix_mode":"automatic_per_node","restart":"reload","node_scope":"each_node; ALTER SYSTEM is not replicated"},
+    "D-09": {"title":"일정 횟수의 로그인 실패 시 이에 대한 잠금정책 설정","assessment":"manual_external_authentication_policy","implementation":"manual_review_required","baseline_keys":[],"fix_mode":"manual","restart":"authentication_provider_dependent","node_scope":"authentication_provider_and_network"},
+    "D-10": {"title":"원격에서 DB 서버로의 접속 제한","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["allowed_cidrs"],"fix_mode":"manual","restart":"reload_or_patroni_managed_change","node_scope":"all_nodes_and_network_controls","source_page":628},
+    "D-11": {"title":"DBA 이외의 인가되지 않은 사용자가 시스템 테이블에 접근할 수 없도록 설정","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["dba_roles"],"fix_mode":"manual","restart":"no","node_scope":"per_database","source_page":633},
+    "D-12": {"title":"안전한 리스너 비밀번호 설정 및 사용","assessment":"not_applicable_for_postgresql_oracle_listener_control","implementation":"not_implemented_for_oracle","baseline_keys":[],"fix_mode":"manual","restart":"product_dependent","node_scope":"Oracle Listener"},
+    "D-13": {"title":"불필요한 ODBC/OLE-DB 데이터 소스와 드라이브를 제거하여 사용","assessment":"automated_os_inventory_then_manual_usage_review","implementation":"partial_manual_usage_review","baseline_keys":[],"fix_mode":"manual","restart":"depends_on_removed_driver_or_service","node_scope":"each_host"},
+    "D-14": {"title":"데이터베이스의 주요 설정파일, 비밀번호 파일 등과 같은 주요 파일들의 접근 권한이 적절하게 설정","assessment":"automated_file_metadata_inspection","implementation":"implemented","baseline_keys":[],"fix_mode":"automatic_per_node_with_manual_exceptions","restart":"no; recheck after Patroni regeneration","node_scope":"each_node","source_page":null},
+    "D-15": {"title":"관리자 이외의 사용자가 오라클 리스너의 접속을 통해 리스너 로그 및 trace 파일에 대한 변경 제한","assessment":"not_applicable_for_postgresql_oracle_listener_control","implementation":"not_implemented_for_oracle","baseline_keys":[],"fix_mode":"manual","restart":"no","node_scope":"Oracle Listener"},
+    "D-16": {"title":"Windows 인증 모드 사용","assessment":"not_applicable_for_linux_postgresql_windows_control","implementation":"not_implemented_for_windows_dbms","baseline_keys":[],"fix_mode":"manual","restart":"product_dependent","node_scope":"Windows DBMS"},
+    "D-17": {"title":"Audit Table은 데이터베이스 관리자 계정에 접근하도록 제한","assessment":"manual_policy_and_object_inventory","implementation":"manual_review_required","baseline_keys":[],"fix_mode":"manual","restart":"no","node_scope":"per_database"},
+    "D-18": {"title":"응용프로그램 또는 DBA 계정의 Role이 Public으로 설정되지 않도록 조정","assessment":"not_applicable_for_postgresql_oracle_role_control","implementation":"not_implemented_for_oracle","baseline_keys":[],"fix_mode":"manual","restart":"no","node_scope":"Oracle DBMS"},
+    "D-19": {"title":"OS_ROLES, REMOTE_OS_AUTHENTICATION, REMOTE_OS_ROLES를 FALSE로 설정","assessment":"not_applicable_for_postgresql_oracle_parameters","implementation":"not_implemented_for_oracle","baseline_keys":[],"fix_mode":"manual","restart":"Oracle_version_dependent","node_scope":"Oracle instances"},
+    "D-20": {"title":"인가되지 않은 Object owner의 제한","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["allowed_owners"],"fix_mode":"manual","restart":"no","node_scope":"per_database","source_page":652},
+    "D-21": {"title":"인가되지 않은 GRANT OPTION 사용 제한","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["allowed_grant_roles"],"fix_mode":"manual","restart":"no","node_scope":"per_database"},
+    "D-22": {"title":"데이터베이스의 자원 제한 기능을 TRUE로 설정","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["required_settings"],"fix_mode":"manual","restart":"setting_context_dependent","node_scope":"each_node_and_role"},
+    "D-23": {"title":"xp_cmdshell 사용 제한","assessment":"not_applicable_for_postgresql_sql_server_control","implementation":"not_implemented_for_sql_server","baseline_keys":[],"fix_mode":"manual","restart":"no","node_scope":"SQL Server"},
+    "D-24": {"title":"Registry Procedure 권한 제한","assessment":"not_applicable_for_postgresql_oracle_control","implementation":"not_implemented_for_oracle","baseline_keys":[],"fix_mode":"manual","restart":"no","node_scope":"Oracle DBMS"},
+    "D-25": {"title":"주기적 보안 패치 및 벤더 권고 사항 적용","assessment":"automated_version_check_with_baseline","implementation":"implemented_with_manual_patch_process","baseline_keys":["minimum_version_num"],"fix_mode":"manual","restart":"yes; rolling maintenance required","node_scope":"each_node","source_page":663},
+    "D-26": {"title":"데이터베이스의 접근, 변경, 삭제 등의 감사 기록이 기관의 감사 기록 정책에 적합하도록 설정","assessment":"automated_with_baseline","implementation":"implemented","baseline_keys":["required_settings"],"fix_mode":"automatic_for_reloadable_settings_with_manual_restart_settings","restart":"setting_context_dependent","node_scope":"each_node; ALTER SYSTEM is not replicated","source_page":666}
+  }
+}

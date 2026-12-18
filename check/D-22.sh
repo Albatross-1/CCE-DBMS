@@ -11,6 +11,7 @@ import sys
 CODE = "D-22"
 UNIT = re.compile(r"(?:postgresql(?:-[0-9]+|@[\w.-]*)?|patroni(?:@[\w.-]*)?)\.service")
 SETTING = re.compile(r"[a-z_][a-z0-9_.]{0,62}")
+SECRET_SETTING = re.compile(r"conninfo|password|passphrase|secret|key|command", re.I)
 
 def command(*args):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -38,9 +39,13 @@ def report():
         policy = data.get(CODE, {}) if isinstance(data, dict) else {}
         required = policy.get("required_settings")
         if not isinstance(required, dict) or not required:
+            evidence = "PostgreSQL 자원 제한은 기관 기준값에 따라 달라 D-22.required_settings가 필요합니다."
             print(json.dumps({"schema_version": 1, "code": CODE, "status": "unknown",
                               "reason_code": "baseline_required",
-                              "evidence": "PostgreSQL 자원 제한은 기관 기준값에 따라 달라 D-22.required_settings가 필요합니다."}, ensure_ascii=False))
+                              "evidence": evidence, "verdict_reason": evidence,
+                              "observations": [{"target": "D-22.required_settings", "current": "기관 기준값 미지정",
+                                                "expected": "승인된 자원 제한 설정", "ok": None,
+                                                "note": "기준값을 지정하면 해당 설정의 실제값을 자동 비교합니다.", "decisive": True}]}, ensure_ascii=False))
             return 2
         if not all(isinstance(k, str) and SETTING.fullmatch(k) and isinstance(v, (str, int, bool))
                    for k, v in required.items()):
@@ -56,6 +61,25 @@ def report():
             return str(value).strip().lower()
         different = [key for key, value in required.items()
                      if values.get(key) is None or normalize(values[key]) != normalize(value)]
+        def clip(value):
+            text = " ".join(str(value).split())
+            return text if len(text) <= 200 else text[:199] + "…"
+
+        observations = [{"target": key, "current": "(값 숨김)" if SECRET_SETTING.search(key) else "(미설정)" if values.get(key) is None else str(values[key]),
+                         "expected": None if SECRET_SETTING.search(key) else "on" if value is True else "off" if value is False else clip(value),
+                         "ok": key not in different,
+                         "note": "D-22.required_settings 기관 기준값과 비교", "decisive": key in different}
+                        for key, value in sorted(required.items())]
+        for row in observations:
+            row["current"] = clip(row["current"])
+        if not different:
+            for row in observations:
+                row["decisive"] = True
+        observations.sort(key=lambda row: (not row["decisive"], row["ok"] is not False))
+        if len(observations) > 30:
+            omitted = len(observations) - 29
+            observations = observations[:29] + [{"target": "(생략)", "current": "{}개 더 있음".format(omitted),
+                                                  "expected": None, "ok": None, "note": "현재 상태 추가 행 생략", "decisive": False}]
         if different:
             status, rc = "fail", 1
             evidence = f"승인된 자원 제한 설정과 다른 항목 {len(different)}개: {', '.join(different[:10])}"
@@ -65,8 +89,10 @@ def report():
         reason = None
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         status, reason, rc, evidence = "unknown", "manual_review_required", 2, str(exc)[:1024]
+        observations = []
     print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
-                      "reason_code": reason, "evidence": evidence}, ensure_ascii=False))
+                      "reason_code": reason, "evidence": evidence, "verdict_reason": evidence,
+                      "observations": observations}, ensure_ascii=False))
     return rc
 
 sys.exit(report())

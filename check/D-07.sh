@@ -20,6 +20,7 @@ def command(*args):
     return result.stdout.strip()
 
 def report():
+    observations = []
     try:
         units = command("systemctl", "list-units", "--state=active", "--plain", "--no-legend",
                         "postgresql*.service", "patroni*.service")
@@ -50,11 +51,16 @@ def report():
         else:
             status, evidence = "pass", f"PostgreSQL master PID {pid}가 비root 계정 {username} (UID {uid})으로 실행 중입니다."
             rc = 0
+        observations = [{"target": "PostgreSQL master process", "current": f"PID {pid}; UID {uid}",
+                         "expected": "non-root UID", "ok": 0 not in uids,
+                         "note": "실행 중인 master 프로세스의 실제 UID", "decisive": True}]
     except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as exc:
         status, evidence, rc = "unknown", str(exc)[:1024], 2
+    reason = evidence
     print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
                       "reason_code": "manual_review_required" if rc == 2 else None,
-                      "evidence": evidence}, ensure_ascii=False))
+                      "evidence": evidence, "verdict_reason": reason,
+                      "observations": observations}, ensure_ascii=False))
     return rc
 
 sys.exit(report())

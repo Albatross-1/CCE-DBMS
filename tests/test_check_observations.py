@@ -84,7 +84,8 @@ D26_POLICY = {"D-26": {"required_settings": {"log_connections": "on", "log_state
 
 
 def d03(*entries, preload="passwordcheck", rules=0):
-    return fixed({"roles": [{"name": name, "days": days, "protected": name == "postgres",
+    return fixed({"database_role": "writer", "database_cluster_id": "7412345678901234567",
+                  "roles": [{"name": name, "days": days, "protected": name == "postgres",
                              "rolpassword": SCRAM} for name, days in entries],
                   "preload": preload, "password_rules": rules})
 
@@ -277,6 +278,13 @@ class ObservationContractTest(unittest.TestCase):
                 self.assertEqual(rc, {"pass": 0, "fail": 1, "unknown": 2}[status])
                 self.assertEqual((report["schema_version"], report["code"]), (1, code))
                 self.assertIsInstance(report["evidence"], str)
+
+    def test_d03_reports_live_role_and_cluster_identity(self):
+        d03_reports = [report for code, _, _, _, report in self.runs if code == "D-03"]
+        self.assertTrue(d03_reports)
+        for report in d03_reports:
+            self.assertEqual(report["database_role"], "writer")
+            self.assertEqual(report["database_cluster_id"], "7412345678901234567")
 
     def test_observation_format_and_limits(self):
         for code, name, _, _, report in self.runs:

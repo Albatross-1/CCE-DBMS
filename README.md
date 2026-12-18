@@ -31,6 +31,32 @@
 | D-25 | 주기적 보안 패치 및 벤더 권고 사항 적용 | |
 | D-26 | 데이터베이스의 접근, 변경, 삭제 등의 감사 기록이 기관의 감사 기록 정책에 적합하도록 설정 | |
 
+## 전체 점검·보고서 실행
+
+지원 DBMS는 PostgreSQL입니다. 설치된 PostgreSQL 버전을 런타임에 조회하며, 저장소의 통합 테스트는 PostgreSQL 16을 대상으로 합니다. 다른 주요 버전은 통합 검증 범위로 주장하지 않습니다. Oracle Listener, SQL Server, Windows 전용 항목은 PostgreSQL 대상에서 `not_applicable`로 표시합니다. 이 저장소는 Oracle·SQL Server·Windows 점검을 구현하지 않습니다.
+
+26개 항목을 한 번 실행하고 공통 결과 구조로 받으려면 다음을 사용합니다. 점검은 읽기 전용이고, 조치 스크립트는 `--describe`만 호출합니다.
+
+```bash
+python3 check/run_all.py --baseline cce-baseline.json --format json --output cce-report.json
+python3 check/run_all.py --input cce-report.json --format html --output cce-report.html
+python3 check/run_all.py --input cce-report.json --format xlsx --output cce-report.xlsx
+```
+
+기준값은 `--baseline` 파일 또는 기존 `ALBATROSS_CCE_BASELINE` 환경 변수에서 읽습니다. `--code D-03 --code D-26`처럼 필요한 항목만 실행할 수도 있습니다. 점검 실패가 있으면 종료 코드 1, 수동 확인이나 수집 오류가 있으면 2, 그 외에는 0입니다. 출력 파일은 JSON 보고서와 같은 정규화 결과를 사용합니다.
+
+JSON 보고서는 `schema_version: 2`이며 각 항목에 ID·제목·중요도 필드·판정·근거·현재 상태·기준값·실제값·위반 상세·조치 방식·조치 스크립트와 가이드·재시작 요구·주의사항·점검 시각·출처·노드 정보를 담습니다. 기준 문서나 기관 정책에서 중요도 등급을 찾지 못한 항목은 등급을 임의로 만들지 않고 `severity: null`과 `severity_basis`를 제공합니다. 직접 `check/D-XX.sh`를 실행하는 기존 소비자는 `schema_version: 1` 결과를 계속 받습니다.
+
+각 HA 노드에서 JSON 보고서를 만든 다음 비교 보고서로 합칠 수 있습니다. 노드 호스트명, DB 역할, 클러스터 ID, PostgreSQL 버전 및 관찰 대상별 값 차이를 표시합니다.
+
+```bash
+python3 check/run_all.py --baseline cce-baseline.json --format json --output writer.json
+python3 check/run_all.py --baseline cce-baseline.json --format json --output replica.json
+python3 check/run_all.py --merge writer.json replica.json --format html --output node-comparison.html
+```
+
+`check/controls.json`은 전체 항목의 지원 범위, 판정 방법, 기준값, 자동·수동 조치 방식, 노드 범위 및 출처 정보를 관리합니다. 전수 구현 현황과 남은 제약은 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)에 기록합니다.
+
 ## 점검 스크립트 (check/)
 
 `check/`에는 D-01~D-26 항목별 PostgreSQL 점검 스크립트가 있습니다. 기준값이나 외부 증적이 필요한 경우 결과를 `unknown`으로 반환하며, PostgreSQL 범위 밖인 Oracle·SQL Server·Windows 전용 항목은 `not_applicable`로 표시합니다. D-05, D-09, D-17은 외부 인증 정책이나 운영 증적을 확인해야 하므로 수동 점검입니다.
@@ -357,4 +383,4 @@ sudo env "PATH=$PATH" bash tests/integration/run_d03_integration.sh
    - 수동 안내 항목의 `manual_action_required`
 3. **`cce_remediation_requirements.json`의 D-10 허용 방식 정리**: 지금은 `postgresql_setting`과 `managed_block`을 허용하지만, Patroni 환경에서는 둘 다 쓸 수 없습니다. 수동 항목(`manual_only`)으로 바꿀지 검토합니다.
 4. **pg_hba 관리 위치 정하기**: 지금 배포는 pg_hba를 `bootstrap.pg_hba`로 처음 한 번만 만듭니다. D-01·D-10 안내처럼 `patronictl edit-config`로 `postgresql.pg_hba`를 넣으면, 그 목록이 모든 노드의 pg_hba.conf 전체를 대체합니다. 배포 템플릿이 처음부터 DCS나 `postgresql.pg_hba`로 관리하게 바꿀지 정합니다.
-5. **콘솔 표시용 고정 커밋 갱신**: albatross-mgmt가 이 두 필드를 표시하려면, 이 변경을 커밋한 뒤 mgmt가 고정한 CCE-DBMS 커밋을 올려야 합니다.
+5. **콘솔·노드 비교 연동**: albatross-mgmt 저장소는 이 작업 범위 밖입니다. 콘솔이 전체 상세 화면과 노드 비교를 사용하려면 이 저장소의 `check/run_all.py` schema 2 보고서를 소비하도록 연결하고, HTML·Excel 내보내기에도 같은 데이터를 사용한 뒤 고정한 CCE-DBMS 커밋을 갱신해야 합니다. 항목별 `check/D-XX.sh` 직접 실행은 기존 schema 1 계약을 유지합니다.
