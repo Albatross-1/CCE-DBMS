@@ -352,6 +352,16 @@ def collect_evidence():
     return inspect()[:2]
 
 
+def review_snippet(status, rows):
+    snippet = fix_snippet(status, rows)
+    if status != "unknown" or snippet is not None:
+        return snippet
+    return {"language": "shell", "title": "시스템 테이블 권한 재점검",
+            "lines": ["# 수동 확인 안내입니다. 설정 변경과 재시작은 필요하지 않습니다.",
+                      "# 누락된 DB와 접속 가능 여부를 확인하고 담당자가 pg_authid 및 pg_shadow 조회 권한을 대조하세요.",
+                      "# 수집이 끝나면 D-11을 다시 점검해 판정 근거를 확인하세요."]}
+
+
 def report():
     verdict, rows, reason = 2, [], None
     try:
@@ -365,7 +375,7 @@ def report():
                       "evidence": evidence[:1024],
                       "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
                       "observations": bounded(rows),
-                      "fix_snippet": fix_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows)}, ensure_ascii=False))
+                      "fix_snippet": review_snippet({0: "pass", 1: "fail"}.get(verdict, "unknown"), rows)}, ensure_ascii=False))
     return verdict
 
 

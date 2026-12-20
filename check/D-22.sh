@@ -44,11 +44,16 @@ def emit(result):
                 "target": CODE, "current": "수집 미완료", "expected": None,
                 "ok": None, "note": result["evidence"], "decisive": True,
             }]
-        if not rows or result.get("reason_code") == "baseline_required":
-            lines = ["# 점검 근거 또는 승인 기준을 먼저 확인하세요.",
-                     "# 확인 전에는 설정을 변경하지 마세요."]
+        if result.get("reason_code") == "baseline_required":
+            lines = ["# D-22.required_settings에 기관이 승인한 설정 이름과 단위를 포함한 값을 지정하세요.",
+                     "# 적용 중인 값을 그대로 기준으로 채택하지 말고 D-22를 다시 점검하세요."]
+        elif result["status"] == "fail":
+            count = sum(row.get("ok") is False for row in rows)
+            lines = ["# 현재 상태 표의 미충족 설정 {}건에서 실제값과 기준값의 단위를 대조하세요.".format(count),
+                     "# 서버 및 역할별 적용 범위와 재시작 필요 여부를 확인하고 D-22를 재점검하세요."]
         else:
-            lines = ["# D-22.required_settings의 기관 승인값과 실제 설정의 단위를 대조하세요.", "# 서버와 역할별 적용 범위 및 재시작 필요 여부를 확인하세요."]
+            lines = ["# 자원 제한 기준값의 형식과 DB 접속 상태를 확인하세요.",
+                     "# 값을 수집하기 전에는 설정을 변경하지 말고 D-22를 다시 점검하세요."]
         result["fix_snippet"] = {
             "language": "ini", "title": "자원 제한 기준 검토", "lines": lines,
         }

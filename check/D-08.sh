@@ -262,6 +262,16 @@ def check():
     return inspect()[:2]
 
 
+def review_snippet(status, rows):
+    snippet = fix_snippet(status, rows)
+    if status != "unknown" or snippet is not None:
+        return snippet
+    return {"language": "shell", "title": "저장 방식 재점검",
+            "lines": ["# 수동 확인 안내입니다. 설정 변경과 재시작은 필요하지 않습니다.",
+                      "# DB 가동 상태와 점검 계정의 조회 권한을 확인한 뒤 저장 방식별 집계를 다시 확인하세요.",
+                      "# 수집이 끝나면 D-08을 다시 점검해 판정 근거를 확인하세요."]}
+
+
 def report():
     rows, reason = [], None
     try:
@@ -275,7 +285,7 @@ def report():
                       "evidence": evidence[:1024],
                       "verdict_reason": clip(reason or unresolved_reason(evidence), REASON_TEXT),
                       "observations": bounded(rows),
-                      "fix_snippet": fix_snippet(status, rows)}, ensure_ascii=False))
+                      "fix_snippet": review_snippet(status, rows)}, ensure_ascii=False))
     return {"pass": 0, "fail": 1, "unknown": 2}[status]
 
 

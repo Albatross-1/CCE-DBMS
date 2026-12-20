@@ -20,11 +20,13 @@ def emit(result):
                 "target": CODE, "current": "수집 미완료", "expected": None,
                 "ok": None, "note": result["evidence"], "decisive": True,
             }]
-        if not rows or result.get("reason_code") == "baseline_required":
-            lines = ["# 점검 근거 또는 승인 기준을 먼저 확인하세요.",
-                     "# 확인 전에는 설정을 변경하지 마세요."]
+        if rows:
+            lines = ["# 현재 드라이버 {} / 데이터 원본 {}".format(rows[0]["current"], rows[1]["current"]),
+                     "# 등록 목록을 업무별 연결 목록과 대조하고 담당자에게 사용 여부를 확인하세요.",
+                     "# 사용 여부가 확인되기 전에는 삭제하지 마세요. 검토 후 D-13을 다시 점검하세요."]
         else:
-            lines = ["# 드라이버와 데이터 원본을 업무 애플리케이션 목록과 대조하세요.", "# 사용 여부가 확인되기 전에는 등록 정보를 삭제하지 마세요."]
+            lines = ["# ODBC 관리 도구 실행 권한과 구성 파일을 읽을 수 있는지 확인하세요.",
+                     "# 조회 실패를 미설치로 판단하지 말고 D-13을 다시 점검하세요."]
         result["fix_snippet"] = {
             "language": "ini", "title": "ODBC 등록 항목 검토", "lines": lines,
         }

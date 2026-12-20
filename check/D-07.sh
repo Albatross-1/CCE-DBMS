@@ -30,11 +30,13 @@ def emit(result):
                 "target": CODE, "current": "수집 미완료", "expected": None,
                 "ok": None, "note": result["evidence"], "decisive": True,
             }]
-        if not rows or result.get("reason_code") == "baseline_required":
-            lines = ["# 점검 근거 또는 승인 기준을 먼저 확인하세요.",
-                     "# 확인 전에는 설정을 변경하지 마세요."]
+        if rows:
+            lines = ["# 현재 프로세스 정보 " + rows[0]["current"],
+                     "# UID 목록에 0이 있습니다. 서비스 실행 사용자와 데이터 경로 소유자를 대조하세요.",
+                     "# 전용 계정 적용을 검토한 뒤 D-07에서 모든 UID가 0이 아닌지 재확인하세요."]
         else:
-            lines = ["# PostgreSQL 서비스 관리자의 실행 계정과 데이터 디렉터리 소유자를 대조하세요.", "# 서비스 중단 영향을 검토한 뒤 승인된 전용 계정으로 운영하세요."]
+            lines = ["# 서비스 인스턴스와 PID 파일, 프로세스 상태를 조회할 수 있는지 확인하세요.",
+                     "# 수집 환경을 복구한 뒤 D-07을 다시 점검하세요."]
         result["fix_snippet"] = {
             "language": "shell", "title": "서비스 실행 계정 검토", "lines": lines,
         }

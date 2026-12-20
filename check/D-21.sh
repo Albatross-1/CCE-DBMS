@@ -45,11 +45,17 @@ def emit(result):
                 "target": CODE, "current": "수집 미완료", "expected": None,
                 "ok": None, "note": result["evidence"], "decisive": True,
             }]
-        if not rows or result.get("reason_code") == "baseline_required":
-            lines = ["-- 점검 근거 또는 승인 기준을 먼저 확인하세요.",
-                     "-- 확인 전에는 설정을 변경하지 마세요."]
+        if result.get("reason_code") == "baseline_required":
+            lines = ["-- D-21.allowed_grant_roles에 승인된 역할 목록을 지정하세요.",
+                     "-- 현재 보유자를 일괄 승인하지 말고 승인 기록과 대조한 뒤 D-21을 재점검하세요."]
+        elif result["status"] == "fail":
+            count = sum(row.get("ok") is False for row in rows)
+            lines = ["-- 현재 상태 표에서 미승인 권한 위임 {}건을 확인하세요.".format(count),
+                     "-- 대상 DB와 역할을 승인 목록에 대조하고 하위 위임 영향을 검토하세요.",
+                     "-- 변경 후 D-21에서 미승인 위임이 남았는지 확인하세요."]
         else:
-            lines = ["-- D-21.allowed_grant_roles와 객체별 권한 위임 승인 내역을 대조하세요.", "-- 권한 변경 전 다른 계정에 위임된 권한과 서비스 영향을 확인하세요."]
+            lines = ["-- 누락된 DB와 점검 계정의 조회 범위를 확인하세요.",
+                     "-- 확인되지 않은 위임은 변경하지 말고 수집 문제 해결 후 D-21을 재점검하세요."]
         result["fix_snippet"] = {
             "language": "sql", "title": "권한 재부여 승인 범위 검토", "lines": lines,
         }

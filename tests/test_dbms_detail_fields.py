@@ -36,7 +36,12 @@ class DetailTests(unittest.TestCase):
         snip = item['fix_snippet']
         if status in ('pass','not_applicable'):
             self.assertIsNone(snip)
-        if snip:
+        else:
+            self.assertIsNotNone(snip)
+            self.assertTrue(snip["title"])
+            self.assertIn(snip["language"], ("shell", "ini", "sql"))
+            self.assertTrue(2 <= len(snip["lines"]) <= 20)
+            self.assertTrue(all(len(line) <= 200 and not line.splitlines()[1:] for line in snip["lines"]))
             self.assertTrue(all(x.startswith(('#','--')) for x in snip['lines']))
 
     def test_common(self):
