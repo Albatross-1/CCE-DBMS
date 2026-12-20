@@ -33,6 +33,28 @@ def query(sql):
                      "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql)
     return json.loads(output)
 
+def emit(result):
+    """화면에는 안내 주석만 제공하고 기존 판정은 그대로 전달한다."""
+    result.setdefault("verdict_reason", result["evidence"])
+    rows = result.setdefault("observations", [])
+    result["fix_snippet"] = None
+    if result["status"] in ("fail", "unknown"):
+        if not rows:
+            result["observations"] = [{
+                "target": CODE, "current": "수집 미완료", "expected": None,
+                "ok": None, "note": result["evidence"], "decisive": True,
+            }]
+        if not rows or result.get("reason_code") == "baseline_required":
+            lines = ["# 점검 근거 또는 승인 기준을 먼저 확인하세요.",
+                     "# 확인 전에는 설정을 변경하지 마세요."]
+        else:
+            lines = ["# D-22.required_settings의 기관 승인값과 실제 설정의 단위를 대조하세요.", "# 서버와 역할별 적용 범위 및 재시작 필요 여부를 확인하세요."]
+        result["fix_snippet"] = {
+            "language": "ini", "title": "자원 제한 기준 검토", "lines": lines,
+        }
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def report():
     try:
         data = json.loads(os.environ.get("ALBATROSS_CCE_BASELINE") or "{}")
@@ -40,12 +62,12 @@ def report():
         required = policy.get("required_settings")
         if not isinstance(required, dict) or not required:
             evidence = "PostgreSQL 자원 제한은 기관 기준값에 따라 달라 D-22.required_settings가 필요합니다."
-            print(json.dumps({"schema_version": 1, "code": CODE, "status": "unknown",
+            emit({"schema_version": 1, "code": CODE, "status": "unknown",
                               "reason_code": "baseline_required",
                               "evidence": evidence, "verdict_reason": evidence,
                               "observations": [{"target": "D-22.required_settings", "current": "기관 기준값 미지정",
                                                 "expected": "승인된 자원 제한 설정", "ok": None,
-                                                "note": "기준값을 지정하면 해당 설정의 실제값을 자동 비교합니다.", "decisive": True}]}, ensure_ascii=False))
+                                                "note": "기준값을 지정하면 해당 설정의 실제값을 자동 비교합니다.", "decisive": True}]})
             return 2
         if not all(isinstance(k, str) and SETTING.fullmatch(k) and isinstance(v, (str, int, bool))
                    for k, v in required.items()):
@@ -90,9 +112,9 @@ def report():
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         status, reason, rc, evidence = "unknown", "manual_review_required", 2, str(exc)[:1024]
         observations = []
-    print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
+    emit({"schema_version": 1, "code": CODE, "status": status,
                       "reason_code": reason, "evidence": evidence, "verdict_reason": evidence,
-                      "observations": observations}, ensure_ascii=False))
+                      "observations": observations})
     return rc
 
 sys.exit(report())

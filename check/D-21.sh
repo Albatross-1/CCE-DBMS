@@ -34,6 +34,28 @@ def query(sql, database="postgres"):
                      "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1", "-c", sql)
     return json.loads(output)
 
+def emit(result):
+    """화면에는 안내 주석만 제공하고 기존 판정은 그대로 전달한다."""
+    result.setdefault("verdict_reason", result["evidence"])
+    rows = result.setdefault("observations", [])
+    result["fix_snippet"] = None
+    if result["status"] in ("fail", "unknown"):
+        if not rows:
+            result["observations"] = [{
+                "target": CODE, "current": "수집 미완료", "expected": None,
+                "ok": None, "note": result["evidence"], "decisive": True,
+            }]
+        if not rows or result.get("reason_code") == "baseline_required":
+            lines = ["-- 점검 근거 또는 승인 기준을 먼저 확인하세요.",
+                     "-- 확인 전에는 설정을 변경하지 마세요."]
+        else:
+            lines = ["-- D-21.allowed_grant_roles와 객체별 권한 위임 승인 내역을 대조하세요.", "-- 권한 변경 전 다른 계정에 위임된 권한과 서비스 영향을 확인하세요."]
+        result["fix_snippet"] = {
+            "language": "sql", "title": "권한 재부여 승인 범위 검토", "lines": lines,
+        }
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def report():
     try:
         baseline = json.loads(os.environ.get("ALBATROSS_CCE_BASELINE") or "{}")
@@ -115,9 +137,9 @@ def report():
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         status, reason, rc, evidence = "unknown", "manual_review_required", 2, str(exc)[:1024]
         observations = []
-    print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
+    emit({"schema_version": 1, "code": CODE, "status": status,
                       "reason_code": reason, "evidence": evidence, "verdict_reason": evidence,
-                      "observations": observations}, ensure_ascii=False))
+                      "observations": observations})
     return rc
 
 sys.exit(report())

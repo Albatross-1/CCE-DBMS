@@ -19,6 +19,28 @@ def command(*args):
         raise ValueError(f"{args[0]} 실행 상태를 확인하지 못했습니다.")
     return result.stdout.strip()
 
+def emit(result):
+    """화면에는 안내 주석만 제공하고 기존 판정은 그대로 전달한다."""
+    result.setdefault("verdict_reason", result["evidence"])
+    rows = result.setdefault("observations", [])
+    result["fix_snippet"] = None
+    if result["status"] in ("fail", "unknown"):
+        if not rows:
+            result["observations"] = [{
+                "target": CODE, "current": "수집 미완료", "expected": None,
+                "ok": None, "note": result["evidence"], "decisive": True,
+            }]
+        if not rows or result.get("reason_code") == "baseline_required":
+            lines = ["# 점검 근거 또는 승인 기준을 먼저 확인하세요.",
+                     "# 확인 전에는 설정을 변경하지 마세요."]
+        else:
+            lines = ["# PostgreSQL 서비스 관리자의 실행 계정과 데이터 디렉터리 소유자를 대조하세요.", "# 서비스 중단 영향을 검토한 뒤 승인된 전용 계정으로 운영하세요."]
+        result["fix_snippet"] = {
+            "language": "shell", "title": "서비스 실행 계정 검토", "lines": lines,
+        }
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def report():
     observations = []
     try:
@@ -57,10 +79,10 @@ def report():
     except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as exc:
         status, evidence, rc = "unknown", str(exc)[:1024], 2
     reason = evidence
-    print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
+    emit({"schema_version": 1, "code": CODE, "status": status,
                       "reason_code": "manual_review_required" if rc == 2 else None,
                       "evidence": evidence, "verdict_reason": reason,
-                      "observations": observations}, ensure_ascii=False))
+                      "observations": observations})
     return rc
 
 sys.exit(report())
