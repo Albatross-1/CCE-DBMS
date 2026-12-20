@@ -385,71 +385,6 @@ def status_label(status):
     return {"pass": "양호", "fail": "취약", "unknown": "수동 확인", "not_applicable": "적용 제외"}.get(status, "확인 필요")
 
 
-REPORT_STYLE = """
-body{font:14px/1.6 system-ui,"Malgun Gothic",sans-serif;margin:3vw;color:#222436;background:#f6f8fc}
-.meta,small{color:#62667a}.summary{display:flex;flex-wrap:wrap;gap:12px;list-style:none;padding:0}
-.summary li,button{background:white;border:1px solid #dedfea;border-radius:8px;padding:7px 12px}
-button,summary{color:#224fc1;cursor:pointer;font:inherit;font-weight:600}
-button:hover{background:#eff4ff}.scroll{overflow:auto}table{border-collapse:collapse;background:white;width:100%}
-th,td{padding:12px;text-align:left;border-bottom:1px solid #e7e7ef;overflow-wrap:anywhere}
-th{background:#edf1fa}body>.scroll>table{min-width:760px}body>.scroll>table>tbody>tr>td:last-child{min-width:100px}
-.fail{--tone:#ba2339}.pass{--tone:#067554}.unknown,.not_applicable{--tone:#62667a}
-.reason,td:nth-child(2),.badge{color:var(--tone,inherit)}.badge{font-weight:700}
-dialog{width:min(920px,94vw);max-height:90vh;padding:0;border:0;border-radius:16px;color:inherit}
-dialog::backdrop{background:#15152677}header{background:white;position:sticky;top:0;border-bottom:1px solid #dedfea;padding:18px 26px}
-article{padding:8px 26px 26px;overflow-wrap:anywhere}header button,.copy{float:right}
-h2{margin:8px 0;font-size:20px}h3{font-size:15px;margin:18px 0 6px}
-.reason,pre{border-radius:6px;padding:12px;background:#f6f6fa}
-.reason{border-left:3px solid var(--tone)}.reason p{margin:4px 0;color:#252637}
-pre{white-space:pre-wrap;overflow-wrap:anywhere}details{margin:10px 0}details table{min-width:500px}
-@media(max-width:600px){article,header{padding:14px}h2{font-size:17px}}
-"""
-
-# Keep native details usable when scripting or modal dialogs are unavailable.
-REPORT_SCRIPT = """
-const modal = document.querySelector('dialog');
-if (modal && typeof modal.showModal === 'function') {
-  const article = modal.querySelector('article');
-  for (const summary of document.querySelectorAll('td > details > summary')) {
-    summary.addEventListener('click', event => {
-      event.preventDefault();
-      const cells = summary.closest('tr').cells;
-      const badge = modal.querySelector('.badge');
-      badge.className = 'badge ' + cells[1].className;
-      badge.textContent = cells[1].textContent + '　' + cells[0].textContent + '　중요도 ' + cells[3].textContent;
-      modal.querySelector('h2').textContent = cells[2].textContent;
-      article.textContent = '';
-      for (const part of Array.from(summary.parentElement.children).slice(1)) {
-        article.appendChild(part.cloneNode(true));
-      }
-      for (const pre of article.querySelectorAll('pre.snippet')) {
-        const button = document.createElement('button');
-        button.textContent = '복사';
-        button.className = 'copy';
-        button.onclick = async () => {
-          try {
-            await navigator.clipboard.writeText(pre.textContent);
-            button.textContent = '복사 완료';
-          } catch {
-            const range = document.createRange();
-            range.selectNodeContents(pre);
-            const selection = window.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-            button.textContent = '선택됨 · 직접 복사';
-          }
-        };
-        pre.before(button);
-      }
-      modal.showModal();
-      modal.scrollTop = 0;
-    });
-  }
-  modal.querySelector('button').onclick = () => modal.close();
-}
-"""
-
-
 def render_html(report):
     counts = report.get("summary", {}).get("counts", {})
     cards = "".join("<li>{}: {}</li>".format(status_label(key), counts.get(key, 0))
@@ -464,7 +399,7 @@ def render_html(report):
         if observations:
             observation_rows = "".join(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
-                    safe(row.get("target")), safe(row.get("current")), safe(row.get("expected") if row.get("expected") is not None else "기준 미지정"),
+                    safe(row.get("target")), safe(row.get("current")), safe(row.get("expected") or "기준 미지정"),
                     safe("양호" if row.get("ok") is True else "미충족" if row.get("ok") is False else "확인 필요"),
                     safe(row.get("note"))) for row in observations)
             state_html = "<table><thead><tr><th>대상</th><th>현재 상태</th><th>기준값</th><th>결과</th><th>참고</th></tr></thead><tbody>{}</tbody></table>".format(observation_rows)
@@ -472,12 +407,12 @@ def render_html(report):
             state_html = "<pre>{}</pre>".format(safe(state))
 
         snippet = item.get("fix_snippet")
-        if isinstance(snippet, dict) and snippet.get("lines"):
+        if isinstance(snippet, dict):
             snippet_text = "\n".join(str(line) for line in snippet.get("lines", []))
-            snippet_html = "<h3>수정할 부분</h3><p>{} · {}</p><pre class='snippet'>{}</pre>".format(
+            snippet_html = "<p>{} · {}</p><pre>{}</pre>".format(
                 safe(snippet.get("title")), safe(snippet.get("language")), safe(snippet_text))
         else:
-            snippet_html = ""
+            snippet_html = "<p>자동 조치 조각이 없습니다. 아래 조치 안내를 확인하세요.</p>"
 
         comparison = item.get("node_comparison") or {}
         compared_nodes = comparison.get("nodes") or []
@@ -499,15 +434,15 @@ def render_html(report):
         evidence_heading = {"pass": "양호 근거", "fail": "취약 근거", "unknown": "수동 확인 내용",
                             "not_applicable": "적용 제외 근거"}.get(status, "판정 근거")
         sources = "".join("<li><a href=\"{}\">{}{}</a></li>".format(
-            safe(source.get("url") if re.match(r"^https?://", str(source.get("url"))) else "#"), safe(source.get("title")),
+            html.escape(str(source.get("url", "")), quote=True), safe(source.get("title")),
             safe(" · p." + str(source["page"]) if source.get("page") else ""))
             for source in item.get("source", []))
         detail = ["<section class=\"reason {}\"><strong>{}</strong><p>{}</p></section>".format(
                       safe(status), safe(evidence_heading), safe(item.get("verdict_reason"))),
-                  "<h3>현재 상태</h3><details><summary>자세히 보기</summary><div class='scroll'>{}</div></details>".format(state_html),
+                  "<h3>현재 상태</h3>{}".format(state_html),
                   "<h3>위반 상세</h3><pre>{}</pre>".format(safe(json.dumps(item.get("violation_details"), ensure_ascii=False, indent=2))),
-                  snippet_html,
-                  "<details><summary>다른 DB 노드 비교</summary><div class='scroll'>{}</div></details>".format(node_html),
+                  "<h3>수정할 부분</h3>{}".format(snippet_html),
+                  "<h3>다른 DB 노드 비교</h3>{}".format(node_html),
                   "<h3>조치 방법</h3><p>{} · <code>{}</code></p><p>{}</p>".format(
                       safe(fix.get("mode") or "manual"), safe(fix.get("script")), safe(fix.get("description"))),
                   "<h4>조치 안내</h4><ol>{}</ol>".format("".join("<li>{}</li>".format(safe(step)) for step in fix.get("resolution_steps", []))),
@@ -527,17 +462,14 @@ def render_html(report):
     return """<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CCE-DBMS 점검 보고서</title><style>
-{style}
+body{{font:15px system-ui,sans-serif;margin:2rem;color:#17212b}}h1{{margin-bottom:.3rem}}.meta{{color:#52616b}}ul.summary{{display:flex;gap:1.5rem;list-style:none;padding:0}}table{{border-collapse:collapse;width:100%;margin-top:1rem}}th,td{{border:1px solid #ccd4da;padding:.65rem;vertical-align:top;text-align:left}}th{{background:#edf2f5}}td.fail{{color:#a21818}}td.unknown{{color:#805500}}td.pass{{color:#176b35}}td.not_applicable{{color:#52616b}}details{{min-width:14rem}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f6f8;padding:.75rem}}code{{overflow-wrap:anywhere}}h3{{margin-bottom:.3rem}}section.reason{{padding:.6rem;border-left:3px solid #52616b;background:#f4f6f8}}section.reason.fail{{border-color:#a21818}}section.reason.pass{{border-color:#176b35}}section.reason.unknown{{border-color:#805500}}
 </style></head><body><h1>CCE-DBMS 점검 보고서</h1>
 <p class="meta">점검 시각: {checked_at} · {node} · 판정: {result}</p>
-<ul class="summary">{cards}</ul><div class="scroll"><table><thead><tr><th>ID</th><th>상태</th><th>항목</th><th>중요도</th><th>판정 근거</th><th>상세</th></tr></thead>
-<tbody>{rows}</tbody></table></div>
-<dialog aria-labelledby="detail-title"><header><button type="button">닫기</button>
-<span class="badge"></span><h2 id="detail-title"></h2><small>{node}　{checked_at}</small></header>
-<article></article></dialog><script>{script}</script></body></html>""".format(
+<ul class="summary">{cards}</ul><table><thead><tr><th>ID</th><th>상태</th><th>항목</th><th>중요도</th><th>판정 근거</th><th>상세</th></tr></thead>
+<tbody>{rows}</tbody></table></body></html>""".format(
         checked_at=html.escape(str(report.get("checked_at", ""))), node=metadata,
-        result=status_label(report.get("summary", {}).get("result", "unknown")),
-        style=REPORT_STYLE, script=REPORT_SCRIPT, cards=cards, rows="".join(rows))
+        result=html.escape(str(report.get("summary", {}).get("result", "unknown"))),
+        cards=cards, rows="".join(rows))
 
 
 def xml_safe(value):

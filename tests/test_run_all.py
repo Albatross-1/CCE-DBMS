@@ -128,19 +128,6 @@ class StandardReportTest(unittest.TestCase):
         self.assertEqual(merged["summary"]["result"], "unknown")
         self.assertEqual(merged["summary"]["drift_controls"], ["D-26"])
 
-    def test_detail_dialog_keeps_fallback_and_escapes_snippet(self):
-        item = {"code": "D-08", "status": "unknown", "title": "test",
-                "fix_snippet": {"language": "shell", "title": "review",
-                                "lines": ["# </pre><script>bad()</script>"]}}
-        page = run_all.render_html({"items": [item]})
-        self.assertIn("<details><summary>상세 보기</summary>", page)
-        self.assertIn("<dialog ", page)
-        self.assertIn("navigator.clipboard.writeText(pre.textContent)", page)
-        self.assertIn("&lt;script&gt;bad()", page)
-        self.assertNotIn("<script>bad()", page)
-        item.update(status="pass", fix_snippet=None)
-        self.assertNotIn("<h3>수정할 부분</h3>", run_all.render_html({"items": [item]}))
-
     def test_html_escapes_report_values(self):
         report = {"checked_at": "time", "summary": {"result": "pass", "counts": {}},
                   "node": {}, "items": [{"code": "D-01", "status": "pass",

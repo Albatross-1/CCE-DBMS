@@ -19,30 +19,6 @@ def command(*args):
         raise ValueError(f"{args[0]} 실행 상태를 확인하지 못했습니다.")
     return result.stdout.strip()
 
-def emit(result):
-    """화면에는 안내 주석만 제공하고 기존 판정은 그대로 전달한다."""
-    result.setdefault("verdict_reason", result["evidence"])
-    rows = result.setdefault("observations", [])
-    result["fix_snippet"] = None
-    if result["status"] in ("fail", "unknown"):
-        if not rows:
-            result["observations"] = [{
-                "target": CODE, "current": "수집 미완료", "expected": None,
-                "ok": None, "note": result["evidence"], "decisive": True,
-            }]
-        if rows:
-            lines = ["# 현재 프로세스 정보 " + rows[0]["current"],
-                     "# UID 목록에 0이 있습니다. 서비스 실행 사용자와 데이터 경로 소유자를 대조하세요.",
-                     "# 전용 계정 적용을 검토한 뒤 D-07에서 모든 UID가 0이 아닌지 재확인하세요."]
-        else:
-            lines = ["# 서비스 인스턴스와 PID 파일, 프로세스 상태를 조회할 수 있는지 확인하세요.",
-                     "# 수집 환경을 복구한 뒤 D-07을 다시 점검하세요."]
-        result["fix_snippet"] = {
-            "language": "shell", "title": "서비스 실행 계정 검토", "lines": lines,
-        }
-    print(json.dumps(result, ensure_ascii=False))
-
-
 def report():
     observations = []
     try:
@@ -81,10 +57,10 @@ def report():
     except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as exc:
         status, evidence, rc = "unknown", str(exc)[:1024], 2
     reason = evidence
-    emit({"schema_version": 1, "code": CODE, "status": status,
+    print(json.dumps({"schema_version": 1, "code": CODE, "status": status,
                       "reason_code": "manual_review_required" if rc == 2 else None,
                       "evidence": evidence, "verdict_reason": reason,
-                      "observations": observations})
+                      "observations": observations}, ensure_ascii=False))
     return rc
 
 sys.exit(report())

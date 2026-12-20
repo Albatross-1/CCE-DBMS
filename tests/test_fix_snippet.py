@@ -55,7 +55,7 @@ class FixSnippetTest(unittest.TestCase):
                     self.assertLessEqual(len(line), 200, line)
                     self.assertNotIn("\n", line)
 
-    def test_snippet_by_verdict(self):
+    def test_null_when_pass_or_not_baseline_missing(self):
         for code, name, status, _, report in self.runs:
             with self.subTest(code=code, case=name):
                 snippet = report["fix_snippet"]
@@ -66,12 +66,8 @@ class FixSnippetTest(unittest.TestCase):
                 elif name == "no_baseline":
                     self.assertIn(code, BASELINE_REQUIRED)
                     self.assertEqual(snippet["language"], "json")
-                elif code in ("D-08", "D-11", "D-20"):
-                    self.assertIsNotNone(snippet)
-                    self.assertFalse(actions(snippet))
-                    self.assertIn(code, " ".join(snippet["lines"]))
                 else:
-                    self.assertIsNone(snippet)
+                    self.assertIsNone(snippet, "수집 실패·기준값과 무관한 수동 확인은 조각이 없어야 합니다.")
 
     def test_header_and_current_value_on_each_action(self):
         for code, name, _, _, report in self.runs:
